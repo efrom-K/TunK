@@ -1,0 +1,41 @@
+name: Windows validation
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  windows:
+    runs-on: windows-latest
+    timeout-minutes: 12
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-node@v4
+        with:
+          node-version: '22'
+          cache: npm
+      - run: npm ci --ignore-scripts
+      - run: npm run build
+      - run: npm run test:client
+      - name: Fetch and verify the official Xray fixture runtime
+        shell: pwsh
+        run: |
+          $archive = Join-Path $env:RUNNER_TEMP 'xray-windows-64.zip'
+          $target = Join-Path $env:RUNNER_TEMP 'tunk-xray'
+          Invoke-WebRequest -Uri 'https://github.com/XTLS/Xray-core/releases/download/v26.11.9/Xray-windows-64.zip' -OutFile $archive
+          $digest = (Get-FileHash -Path $archive -Algorithm SHA256).Hash.ToLowerInvariant()
+          if ($digest -ne '1262522266337b824f07beb8e1375786b437683b3890105469088f8e17e0a69d') { throw 'Xray checksum mismatch' }
+          Expand-Archive -Path $archive -DestinationPath $target
+          "XRAY_BIN=$(Join-Path $target 'xray.exe')" >> $env:GITHUB_ENV
+          if (-not (Get-Command openssl.exe -ErrorAction SilentlyContinue)) {
+            $gitTools = Join-Path $env:ProgramFiles 'Git\usr\bin'
+            if (-not (Test-Path (Join-Path $gitTools 'openssl.exe'))) { throw 'OpenSSL is missing' }
+            $gitTools >> $env:GITHUB_PATH
+          }
+      - name: Run isolated VLESS/TLS relay fixture
+        run: npm run test:relay

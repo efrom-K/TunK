@@ -6,7 +6,11 @@
   "scripts": {
     "dev": "vite",
     "build": "tsc && vite build",
-    "preview": "vite preview"
+    "preview": "vite preview",
+    "connect": "node scripts/connect.mjs",
+    "test:client": "node --test tests/client.test.mjs",
+    "test:relay": "node tests/relay.mjs",
+    "test": "node --test tests/client.test.mjs"
   },
   "dependencies": {
     "@tauri-apps/api": "^2.0.0",
