@@ -1,0 +1,5 @@
+<manifest xmlns:android="http://schemas.android.com/apk/res/android" package="app.tunk.mobile.tests">
+ <uses-sdk android:minSdkVersion="29" android:targetSdkVersion="35"/>
+ <application android:hasCode="true" android:label="TunK instrumented checks"/>
+ <instrumentation android:name="app.tunk.mobile.Checks" android:targetPackage="app.tunk.mobile"/>
+</manifest>

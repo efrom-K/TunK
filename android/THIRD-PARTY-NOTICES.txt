@@ -1,0 +1,12 @@
+TunK Android wrapper and tests: MIT; see LICENSE-TunK in the APK.
+
+The preview includes the unmodified arm64 Android Xray executable from the
+XTLS/Xray-core v26.11.9 upstream release. Xray-core is separately licensed
+under MPL-2.0; see LICENSE-Xray-core in this APK. The complete corresponding
+upstream source is available without charge:
+https://github.com/XTLS/Xray-core/tree/v26.11.9
+Release and its dependency manifest:
+https://github.com/XTLS/Xray-core/releases/tag/v26.11.9
+https://github.com/XTLS/Xray-core/blob/v26.11.9/go.mod
+Bundled third-party components retain their own licenses. TunK's MIT license
+does not relicense Xray or its dependencies.

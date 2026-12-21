@@ -12,21 +12,21 @@
   <a href="LICENSE"><img src="https://img.shields.io/badge/License-MIT-16634B?style=flat-square" alt="MIT"></a>
 </p>
 
-<p align="center"><a href="#platforms">Platforms</a> · <a href="#desktop-quick-start">Quick start</a> · <a href="#performance">Performance</a> · <a href="#development">Development</a></p>
+<p align="center"><a href="#platforms">Platforms</a> · <a href="#desktop-quick-start">Desktop</a> · <a href="#android-preview">Android</a> · <a href="#performance">Performance</a> · <a href="#development">Development</a></p>
 
 ## Why TunK
 
 - **Small footprint.** The desktop client runs a small controller and an upstream Xray process. It does not need a driver or administrator rights in local-proxy mode. See the measurements below for the actual footprint.
 - **Simple interaction.** Paste one profile, start the proxy, and point a SOCKS-capable app to the loopback address. Stop the proxy from the same session.
-- **Clear boundaries.** Only apps you point at TunK use it. It is not a system-wide VPN, does not change Windows DNS or default routes in this mode, and requires a valid TLS certificate.
+- **Clear boundaries.** TunK does not redirect an app unless you configure that app to use its proxy. It is not a system-wide VPN, does not change Windows DNS or default routes in this mode, and requires a valid TLS certificate.
 
 ## Platforms
 
 | Platform | Entry point | What was verified |
 | --- | --- | --- |
 | **macOS** | Desktop command; masked link input | Apple M2: real TCP/TLS relay, outage and recovery, rejection of invalid UUID and wrong certificate name. |
-| **Windows** | Same desktop command; PowerShell-compatible | Automated Windows check configured; not yet verified on a physical PC. |
-| **Android** | Native app under development | Not included in this repository snapshot. |
+| **Windows** | Same desktop command; PowerShell-compatible | [Windows CI](https://github.com/efrom-K/TunK/actions/runs/50817840290): same real relay and recovery fixture passed. No physical Windows PC tested. |
+| **Android** | Native arm64 preview APK | Android 16 emulator: real relay on an isolated test endpoint, credential and certificate rejection, and stop cleanup. |
 | **iOS** | Apple Swift profile module; tunnel app in development | Six profile-import tests passed on M2. No iPhone app or IPA yet. |
 
 The repository also contains an older [Tauri/React desktop interface](public/src/App.tsx) and [Windows TUN experiments](src/network/). They are not the supported connection path described here. A successful React build is not proof of working system-wide tunneling.
@@ -62,6 +62,22 @@ The supported desktop path accepts standard **VLESS over TCP with TLS** and cert
 | Local proxy starts but traffic fails | Check the selected application proxy, the server's certificate/name, and whether your UUID is still authorized. |
 | Traffic returns only in a new connection | Retry from the application after the server is available. Interrupted streams are not resumable. |
 
+## Android preview
+
+The native APK targets **Android 10+ (arm64)**. It starts a foreground service and an authenticated loopback SOCKS5 listener; there is no WebView framework and it does not request the system VPN permission. Android 16/API 36 was tested in an arm64 emulator, not on a physical handset.
+
+1. Open TunK and paste a standard VLESS/TCP/TLS link into the masked field. Android preview accepts a narrower profile: omit optional ALPN and explicit verification flags. Certificate verification is always required.
+2. Tap **Start proxy**, then **Copy local proxy URL** into a SOCKS5-capable app that supports username/password. Each session has a new local port and password. **Local proxy ready** confirms the listener, not a connection to the VPS.
+3. Stop from the app or the foreground notification. TunK does not persist the server key. The local URL expires when the session stops.
+
+To build a development APK, set `ANDROID_HOME` (SDK platform 35 and build-tools 36.0.0) and `JAVA_HOME` (JDK 17+), then run:
+
+```bash
+bash android/build.sh
+```
+
+The script verifies the [official Xray 26.11.9 release](https://github.com/XTLS/Xray-core/releases/tag/v26.11.9) before bundling it and outputs `android/build/TunK-arm64-debug.apk`. This is a debug-signed preview, not a Play Store release. The [emulator-only test](android/tests/run.sh) refuses physical devices and uses synthetic profiles. The tests use an isolated CA only in the positive fixture; the ordinary app rejects untrusted certificates.
+
 ## Performance
 
 **Mac M2, macOS 27.3, Xray 26.11.9, local test only.** Twelve interleaved 256 KiB downloads used a fresh curl process and TCP connection each. The TLS relay added **4.73 ms** to the observed median in this fixture; the proxy case includes an extra test HTTP adapter.
@@ -73,7 +89,11 @@ The supported desktop path accepts standard **VLESS over TCP with TLS** and cert
 | TunK Node controller, process RSS snapshot | 39.2 MiB |
 | Xray client, process RSS snapshot | 28.4 MiB |
 
-These are local medians and a single post-transfer resident-memory snapshot, not Internet speed, peak memory, or a battery benchmark. Germany VPS performance will depend on the network and server.
+These are local medians and a single post-transfer resident-memory snapshot, not Internet speed, peak memory, or a battery benchmark. No public or production DE VPS was probed. Performance on a German VPS will depend on its network and server.
+
+### Android idle memory
+
+Android 16 arm64 emulator, ordinary app with the listener running, no upstream connections or traffic; median of three process observations. The app/service used **31.4 MiB PSS** and Xray **17.4 MiB PSS**, for about **48.8 MiB combined PSS**. PSS apportions shared pages and is not directly comparable to the macOS RSS rows. No real-device memory or battery claim is made.
 
 ## Development
 
@@ -91,4 +111,4 @@ The commands above build the React interface; the desktop relay test uses a real
 
 ## License
 
-TunK source is [MIT](LICENSE). Separately obtained [Xray-core](https://github.com/XTLS/Xray-core/blob/main/LICENSE) is governed by **MPL-2.0** and its own notices. Dependency and platform-tool licenses are unchanged. Report reproducible issues via [GitHub Issues](https://github.com/efrom-K/TunK/issues) without including credentials.
+TunK source is [MIT](LICENSE). The separately obtained desktop runtime and bundled Android [Xray-core v26.11.9 source](https://github.com/XTLS/Xray-core/tree/v26.11.9) are governed by [MPL-2.0](https://github.com/XTLS/Xray-core/blob/v26.11.9/LICENSE) and their own notices. The APK includes the third-party notices. Dependency and platform-tool licenses are unchanged. Report reproducible issues via [GitHub Issues](https://github.com/efrom-K/TunK/issues) without including credentials.
