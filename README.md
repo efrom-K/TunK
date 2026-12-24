@@ -25,7 +25,7 @@
 | Platform | Entry point | What was verified |
 | --- | --- | --- |
 | **macOS** | Desktop command; masked link input | Apple M2: real TCP/TLS relay, outage and recovery, rejection of invalid UUID and wrong certificate name. |
-| **Windows** | Same desktop command; PowerShell-compatible | [Windows CI](https://github.com/efrom-K/TunK/actions/runs/50817840290): same real relay and recovery fixture passed. No physical Windows PC tested. |
+| **Windows** | Same desktop command; PowerShell-compatible | [Windows CI](https://github.com/efrom-K/TunK/actions/runs/50817840290): same real relay and recovery fixture passed. Physical Windows 11/x64 desktop checkpoint also passed (see below). |
 | **Android** | Native arm64 preview APK | Android 16 emulator: real relay on an isolated test endpoint, credential and certificate rejection, and stop cleanup. |
 | **iOS** | Apple Swift profile module and offline review view; tunnel app in development | Profile import and private review-state tests on macOS. No iPhone app or IPA yet. |
 
@@ -114,7 +114,23 @@ Desktop transfer figures and Android PSS are different kinds of measurements; do
 
 Desktop and Apple profile import now reject ambiguous links containing an explicitly empty port or password. Apple also rejects percent-encoded UUIDs, matching strict desktop/Android import. The default port remains 443 when omitted normally.
 
-The legacy React build passed; `npm audit --omit=dev` reported zero production dependency advisories at this checkpoint, while the full install reported eight development-dependency advisories. This is a separate maintenance issue, not a claim that the project is vulnerability-free. No forced dependency upgrades were applied. iOS app/IPA, physical Android/Windows tests, legacy TUN mode and real DE VPS connectivity remain unverified at this checkpoint.
+The legacy React build passed; `npm audit --omit=dev` reported zero production dependency advisories at this checkpoint, while the full install reported eight development-dependency advisories. This is a separate maintenance issue, not a claim that the project is vulnerability-free. No forced dependency upgrades were applied. iOS app/IPA, physical Android tests, legacy TUN mode and real DE VPS connectivity remain unverified at this checkpoint.
+
+### Physical Windows 11 checkpoint
+
+On 24 December 2026 a physical Intel Core i5-11400F (6 cores / 12 threads), 16 GiB RAM Windows 11 x64 desktop was tested with portable Node.js 22.24.0, npm 10.9.9 and Xray 26.11.9. The source and runtime archives were SHA-256 verified before and after transfer. No driver, global installation, system proxy, VPN, routing, DNS or firewall change was performed.
+
+| Verification | Result |
+| --- | --- |
+| Desktop profile/controller checks | 23/23 passed |
+| Loopback VLESS/TLS, two runs | All six scenarios passed; direct repeat exit 0 |
+| Second run, direct / via relay p50 | 13.90 / 18.60 ms (12 paired 256 KiB local transfers, +4.70 ms fixture overhead) |
+| First run, direct / via relay p50 | 14.01 / 19.50 ms (same fixture, sampled process tree) |
+| First run peak observed working set | Child Node 43.5 MiB, Xray 28.9 MiB (max per process, not simultaneous combined memory) |
+| First run last observed CPU time | Child Node ≤0.094 s, Xray ≤0.078 s per process (sampled cumulative time, not utilization or total CPU) |
+| Legacy React build | npm ci and npm run build both exit 0; Vite 572 ms |
+
+Windows tests use the desktop CLI entry point and synthetic loopback TLS credentials. They do not prove a system-wide tunnel, GUI dialog, real German VPS connection or Internet throughput. The Windows benchmark is not directly comparable to the macOS benchmark: hardware, operating system, process launch behavior, and sampling differed. The temporary portable tools were isolated from the installed system.
 
 ## Development
 
