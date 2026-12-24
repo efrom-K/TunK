@@ -159,6 +159,18 @@ Windows tests use the desktop CLI entry point and synthetic loopback TLS credent
 
 The expanded Android ALPN and explicit safe verification flag compatibility was tested at profile/configuration level. The actual relay fixture used the ordinary TLS defaults; no arbitrary remote server, unsupported security mode, system tunnel, or physical Android device was tested. The previous Windows checkpoint tested the earlier 23-case version, not this new 39-case version on physical hardware.
 
+### Final portable desktop checkpoint (24 December 2026)
+
+| Check | macOS Apple M2 | Physical Windows 11 / i5-11400F |
+| --- | --- | --- |
+| Desktop controller tests | 41/41 | 41/41 |
+| Portable package (3 files, source byte-identical) | Offline invocation passed | Offline invocation passed |
+| Local real TLS relay fixture | All six scenarios passed | All six scenarios passed |
+| Local p50 direct / relay (12 paired 256 KiB transfers) | 6.74 / 10.54 ms | 13.76 / 18.12 ms |
+| Legacy React build | Passed | Passed |
+
+The recent occupied-port and missing-core tests confirm ordinary startup failures do not expose the synthetic credential. Apple SwiftUI library build and 13/13 tests passed; the Android signed debug APK build passed and the immediately preceding Android 16 disposable-emulator regression passed unchanged mobile code (including all cross-platform parity checks and ten echo sessions). Windows portable fixtures were removed after confirming the test processes exited. These are local compatibility and correctness results, not Internet speed claims. No system-wide VPN, native GUI installer, iOS IPA, physical Android handset or live DE VPS is certified by this checkpoint. The legacy development-dependency advisory caveat remains.
+
 ## Development
 
 ```bash
