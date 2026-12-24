@@ -1,6 +1,11 @@
 import test from "node:test";
 import assert from "node:assert/strict";
 import { spawnSync } from "node:child_process";
+import net from "node:net";
+import { once } from "node:events";
+import { join } from "node:path";
+import { mkdtemp, rm } from "node:fs/promises";
+import { tmpdir } from "node:os";
 import { profile, config } from "../scripts/connect.mjs";
 const id = "22222222-1111-4444-8888-222222222222";
 const base = "vless://" + id + "@example.com";
@@ -89,5 +94,40 @@ test("offline CLI validates without a core and never prints credentials", () => 
     const output = result.stdout + result.stderr;
     assert.ok(output.includes(valid ? "No connection tested." : "Unsupported security mode."));
     for (const secret of [id, "example.com", "private-marker", "vless://"]) assert.ok(!output.includes(secret));
+  }
+});
+
+test("occupied loopback port fails before starting core", async () => {
+  const server = net.createServer();
+  server.listen(0, "127.0.0.1");
+  await once(server, "listening");
+  const dir = await mkdtemp(join(tmpdir(), "tunk-test-missing-"));
+  try {
+    const result = spawnSync(process.execPath, ["scripts/connect.mjs", "--core", join(dir, "missing-core"), "--port", String(server.address().port)], { input: "vless://" + id + "@127.0.0.1?security=tls", encoding: "utf8", timeout: 5000 });
+    assert.equal(result.status, 1);
+    assert.match(result.stderr, /Local SOCKS port is unavailable/);
+    assert.ok(!result.stderr.includes(id));
+  } finally {
+    server.close();
+    await once(server, "close");
+    await rm(dir, { recursive: true });
+  }
+});
+
+test("missing trusted executable fails with a redacted diagnostic", async () => {
+  const server = net.createServer();
+  server.listen(0, "127.0.0.1");
+  await once(server, "listening");
+  const port = server.address().port;
+  server.close();
+  await once(server, "close");
+  const dir = await mkdtemp(join(tmpdir(), "tunk-test-missing-"));
+  try {
+    const result = spawnSync(process.execPath, ["scripts/connect.mjs", "--core", join(dir, "missing-core"), "--port", String(port)], { input: "vless://" + id + "@127.0.0.1?security=tls", encoding: "utf8", timeout: 5000 });
+    assert.equal(result.status, 1);
+    assert.match(result.stderr, /Xray did not start/);
+    assert.ok(!result.stderr.includes(id));
+  } finally {
+    await rm(dir, { recursive: true });
   }
 });

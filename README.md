@@ -77,6 +77,10 @@ A successful import only confirms compatible syntax and options, not a successfu
 | Local proxy starts but traffic fails | Check the selected application proxy, the server's certificate/name, and whether your UUID is still authorized. |
 | Traffic returns only in a new connection | Retry from the application after the server is available. Interrupted streams are not resumable. |
 
+### Portable desktop package
+
+Run `npm run package:desktop` or `node scripts/package-desktop.mjs`. It creates a new folder under `build/desktop-cli-*` containing exactly `connect.mjs`, a short README and the MIT license. It does not install dependencies, copy private profiles, bundle Xray, or configure the host. Run `node connect.mjs --check-profile` from that folder for offline validation; use the independently obtained, verified Xray runtime only for the supported authorized standard TLS connection mode. This is a portable script package, not an EXE/MSI, DMG, signed GUI app, system VPN or installer. Windows GUI packaging and signing have not been verified.
+
 ## Android preview
 
 The native APK targets **Android 10+ (arm64)**. It starts a foreground service and an authenticated loopback SOCKS5 listener; there is no WebView framework and it does not request the system VPN permission. Android 16/API 36 was tested in an arm64 emulator, not on a physical handset.

@@ -10,7 +10,8 @@
     "connect": "node scripts/connect.mjs",
     "test:client": "node --test tests/client.test.mjs",
     "test:relay": "node tests/relay.mjs",
-    "test": "node --test tests/client.test.mjs"
+    "test": "node --test tests/client.test.mjs",
+    "package:desktop": "node scripts/package-desktop.mjs"
   },
   "dependencies": {
     "@tauri-apps/api": "^2.0.0",
