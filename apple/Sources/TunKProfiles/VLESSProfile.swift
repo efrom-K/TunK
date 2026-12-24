@@ -10,6 +10,7 @@ public struct VLESSProfile: Sendable, Equatable, CustomStringConvertible, Custom
         case address = "A valid server host and port are required."
         case repeatedOption = "The link contains a repeated option."
         case unsupported = "Only standard VLESS over TCP with verified TLS is supported."
+        case unsupportedSecurity = "Unsupported security mode. Only standard certificate-verified TLS is supported."
         public var errorDescription: String? { rawValue }
     }
 
@@ -25,8 +26,10 @@ public struct VLESSProfile: Sendable, Equatable, CustomStringConvertible, Custom
 
     public init(link: String) throws {
         let trimmed = link.trimmingCharacters(in: .whitespacesAndNewlines)
-        guard !trimmed.isEmpty, trimmed.utf8.count <= 4096,
-              trimmed.rangeOfCharacter(from: .controlCharacters) == nil,
+        guard !trimmed.isEmpty, trimmed.utf8.count <= 8192,
+              trimmed.rangeOfCharacter(from: .whitespacesAndNewlines.union(.controlCharacters)) == nil,
+              !trimmed.contains("\\"),
+              trimmed.range(of: "%(?![0-9a-fA-F]{2})", options: .regularExpression) == nil,
               let parts = URLComponents(string: trimmed), parts.scheme?.lowercased() == "vless",
               parts.path.isEmpty || parts.path == "/" else {
             throw ImportError.malformed
@@ -57,13 +60,11 @@ public struct VLESSProfile: Sendable, Equatable, CustomStringConvertible, Custom
                                      "flow", "headerType", "allowInsecure"]
         for item in parts.queryItems ?? [] {
             guard options[item.name] == nil else { throw ImportError.repeatedOption }
-            guard accepted.contains(item.name),
-                  let value = item.value, !value.isEmpty || item.name == "flow" else {
-                throw ImportError.unsupported
-            }
+            guard !item.name.isEmpty, let value = item.value else { throw ImportError.malformed }
             options[item.name] = value
         }
-        guard options["security"] == "tls",
+        guard options["security"] == "tls" else { throw ImportError.unsupportedSecurity }
+        guard options.keys.allSatisfy({ accepted.contains($0) }),
               ["tcp", "raw"].contains(options["type"] ?? "tcp"),
               (options["encryption"] ?? "none") == "none",
               (options["flow"] ?? "").isEmpty,
@@ -77,7 +78,7 @@ public struct VLESSProfile: Sendable, Equatable, CustomStringConvertible, Custom
             throw ImportError.unsupported
         }
         let serverName = options["sni"] ?? address
-        guard Self.validHost(serverName) else { throw ImportError.address }
+        guard Self.validHost(serverName), serverName.lowercased() != "frommitm" else { throw ImportError.address }
 
         self.server = address
         self.port = port

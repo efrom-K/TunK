@@ -22,7 +22,7 @@ public final class MainActivity extends Activity {
   key.setInputType(InputType.TYPE_CLASS_TEXT|InputType.TYPE_TEXT_VARIATION_PASSWORD|InputType.TYPE_TEXT_FLAG_NO_SUGGESTIONS);key.setHint("vless://…");layout.addView(key);
   label("TCP + TLS only. Paste a key from a server you control or have permission to use.",14);gap(16);
   toggle=new Button(this);layout.addView(toggle);toggle.setOnClickListener(v->{if(active()){startService(new Intent(this,ProxyService.class).setAction(ProxyService.STOP));return;}
-   String p=key.getText().toString();try{Profile.parse(p);}catch(Exception e){key.setError("Use a valid standard VLESS TCP/TLS link.");return;}
+   String p=key.getText().toString();try{Profile.parse(p);}catch(Profile.ImportError e){key.setError(e.getMessage());return;}
    try{startForegroundService(new Intent(this,ProxyService.class).putExtra("profile",p));key.setText("");toggle.setEnabled(false);}catch(RuntimeException e){status.setText("Android could not start the session.");}
   });
   gap(16);status=label("",22);detail=label("",15);detail.setTextIsSelectable(true);gap(12);

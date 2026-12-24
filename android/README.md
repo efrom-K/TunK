@@ -16,7 +16,7 @@ Device-wide VPN, TUN, UDP relay, subscription imports, always-on reconnection an
 
 `vless://<uuid>@<host>:443?type=tcp&security=tls&sni=<certificate-name>#label`
 
-Android accepts ordinary TLS, `tcp`/`raw`, optional `encryption=none`, `headerType=none`, an optional SNI, and an empty flow. Unknown parameters, repeated query keys, and insecure or different transports are rejected rather than ignored. Android does not yet accept optional ALPN or `allowInsecure` fields, including `allowInsecure=false`. The app uses upstream certificate verification; it has no unverified TLS switch. A key for a different protocol/transport is not interchangeable. The synthetic example above is not a live service.
+Android accepts ordinary TLS, `tcp`/`raw`, optional `encryption=none`, `headerType=none`, an optional SNI, and an empty flow. Unknown parameters, repeated query keys, and insecure or different transports are rejected rather than ignored. Android accepts the ordinary ALPN options `h2` and `http/1.1`, plus explicit `allowInsecure=false` or `0`; insecure values remain rejected. Unsupported security modes are reported without displaying the link or credentials. The app uses upstream certificate verification; it has no unverified TLS switch. A key for a different protocol/transport is not interchangeable. The synthetic example above is not a live service.
 
 ## Build locally
 

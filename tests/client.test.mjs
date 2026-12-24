@@ -1,5 +1,6 @@
 import test from "node:test";
 import assert from "node:assert/strict";
+import { spawnSync } from "node:child_process";
 import { profile, config } from "../scripts/connect.mjs";
 const id = "22222222-1111-4444-8888-222222222222";
 const base = "vless://" + id + "@example.com";
@@ -59,3 +60,34 @@ for (const raw of [
   );
 test("rejects invalid local port", () =>
   assert.throws(() => config(profile(base + "?security=tls"), 0)));
+
+const compatible = [
+  base + "?security=tls",
+  base + ":8443/?security=tls#Office%20profile",
+  "VLESS://" + id.toUpperCase() + "@vpn.example?security=tls",
+  "vless://" + id + "@[2001:db8::1]:443?security=tls&sni=vpn.example",
+  base + "?security=tls&type=raw&flow=&headerType=none&allowInsecure=0&alpn=h2%2Chttp%2F1.1",
+  base + "?type=tcp&security=tls&allowInsecure=false&encryption=none",
+];
+for (const [i, link] of compatible.entries())
+  test("cross-platform standard profile " + i, () => {
+    const cfg = config(profile(link), 10808);
+    assert.equal(cfg.outbounds[0].streamSettings.security, "tls");
+    assert.notEqual(cfg.outbounds[0].streamSettings.tlsSettings.allowInsecure, true);
+  });
+for (const q of ["security=tls&", "security=tls&&type=tcp", "security=tls&sni=%ZZ", "security=tls&allowInsecure=1", "security=tls&sni=", "security=tls&sni=frommitm"])
+  test("cross-platform malformed or unsafe option " + q, () => assert.throws(() => profile(base + "?" + q)));
+for (const mode of ["reality", "none", "unknown"])
+  test("unsupported mode classified without exposing details: " + mode, () => {
+    const link = base + "?security=" + mode + "&unrecognized=private-marker";
+    assert.throws(() => profile(link), { message: "Unsupported security mode. Only standard certificate-verified TLS is supported." });
+  });
+test("offline CLI validates without a core and never prints credentials", () => {
+  for (const [link, valid] of [[compatible[0], true], [base + "?security=reality&unrecognized=private-marker", false]]) {
+    const result = spawnSync(process.execPath, ["scripts/connect.mjs", "--check-profile"], { input: link, encoding: "utf8", timeout: 5000 });
+    assert.equal(result.status, valid ? 0 : 1);
+    const output = result.stdout + result.stderr;
+    assert.ok(output.includes(valid ? "No connection tested." : "Unsupported security mode."));
+    for (const secret of [id, "example.com", "private-marker", "vless://"]) assert.ok(!output.includes(secret));
+  }
+});

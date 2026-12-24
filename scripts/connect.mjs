@@ -21,8 +21,8 @@ const parsePort = (n) =>
     ? Number(n)
     : die("Invalid port.");
 export function profile(input) {
-  const raw = input.trim();
-  if (raw.length > 8192 || /[\s\u0000-\u001f\\]/u.test(raw))
+  const raw = typeof input === "string" ? input.trim() : "";
+  if (!raw || Buffer.byteLength(raw, "utf8") > 8192 || /[\s\u0000-\u001f\\]/u.test(raw) || /%(?![0-9a-f]{2})/i.test(raw))
     die("Invalid VLESS link.");
   // URL normalizes an empty explicit password or port away. Reject these
   // ambiguous forms before parsing so all platform importers fail closed.
@@ -54,11 +54,15 @@ export function profile(input) {
     "allowInsecure",
     "alpn",
   ]);
+  if (!u.search || u.search.slice(1).split("&").some((part) => !/^[^=]+=/u.test(part)))
+    die("Invalid profile options.");
   for (const k of q.keys())
-    if (!allowed.has(k) || q.getAll(k).length !== 1)
-      die("Unsupported or duplicate VLESS parameter.");
+    if (q.getAll(k).length !== 1) die("The link contains a repeated option.");
+  if (q.get("security") !== "tls")
+    die("Unsupported security mode. Only standard certificate-verified TLS is supported.");
+  for (const k of q.keys())
+    if (!allowed.has(k)) die("Unsupported profile option.");
   if (
-    q.get("security") !== "tls" ||
     !["tcp", "raw"].includes(q.get("type") ?? "tcp") ||
     (q.get("encryption") ?? "none") !== "none" ||
     (q.get("flow") ?? "") ||
@@ -223,22 +227,29 @@ export async function connect(argv) {
   let core,
     ca,
     port = 10808,
-    gui = false;
+    gui = false,
+    checkOnly = false;
   for (let i = 0; i < argv.length; i++) {
     const arg = argv[i];
     if (arg === "--core") core = argv[++i];
     else if (arg === "--port") port = parsePort(argv[++i]);
     else if (arg === "--prompt") gui = true;
+    else if (arg === "--check-profile") checkOnly = true;
     else if (arg === "--ca-file") {
       ca = argv[++i];
       if (!ca || !isAbsolute(ca))
         die("Select a trusted CA with an absolute path.");
     } else if (arg === "--help") {
       console.log(
-        "TunK | connect --core ABSOLUTE_XRAY_PATH [--port 10808] [--prompt] [--ca-file ABSOLUTE_PEM]\nEnter your link securely at the prompt or on stdin. The proxy handles TCP for configured apps only. Ctrl+C stops it.",
+        "TunK | connect --core ABSOLUTE_XRAY_PATH [--port 10808] [--prompt] [--ca-file ABSOLUTE_PEM]\nEnter your link securely at the prompt or on stdin. --check-profile validates the format without a core or network connection. The proxy handles TCP for configured apps only. Ctrl+C stops it.",
       );
       return;
     } else die("Unknown option. Use --help.");
+  }
+  if (checkOnly) {
+    profile(await readProfile(gui));
+    console.log("Profile format accepted. No connection tested.");
+    return;
   }
   if (!core || !isAbsolute(core))
     die("Use --core with the absolute path to the trusted Xray executable.");

@@ -53,6 +53,21 @@ For an authorized VPS in Germany, the country is not a client setting. What matt
 
 The supported desktop path accepts standard **VLESS over TCP with TLS** and certificate validation. It does not silently fall back to plaintext or accept unsupported transports. Ports and optional TLS server names must match the server configuration. The client cannot restore an already broken TCP session; after the server returns, apps make new connections through the same local proxy.
 
+### Offline profile check and compatibility
+
+To check the format before connecting on macOS or Windows, run `npm run connect -- --check-profile` (add `--prompt` for the masked dialog). This does not need Xray and makes no connection. It prints only a status; the imported link is not echoed. Android shows a reason beside the masked field, and the Apple review view checks locally without starting a tunnel.
+
+| Profile form | Desktop | Android | Apple import |
+| --- | --- | --- | --- |
+| Standard TCP / raw alias + verified TLS | Accepted | Accepted | Accepted |
+| Hostname, explicit port, IPv6 with certificate name | Accepted | Accepted | Accepted |
+| Omitted port (443), optional path `/`, percent-escaped display label | Accepted | Accepted | Accepted |
+| Ordinary TLS ALPN `h2`, `http/1.1`; explicit `allowInsecure=0` or `false` | Accepted | Accepted | Accepted |
+| Unsupported security mode, transport or non-standard option | Rejected | Rejected | Rejected |
+| Duplicate or malformed options, empty explicit password or port, unsafe TLS flags | Rejected | Rejected | Rejected |
+
+A successful import only confirms compatible syntax and options, not a successful TLS handshake or server authorization. Other security modes are deliberately not implemented. They are reported as unsupported without echoing any credential or silently weakening certificate checks. The legacy Tauri/TUN code remains outside this supported path.
+
 ### Troubleshooting
 
 | What you see | Check |
@@ -66,7 +81,7 @@ The supported desktop path accepts standard **VLESS over TCP with TLS** and cert
 
 The native APK targets **Android 10+ (arm64)**. It starts a foreground service and an authenticated loopback SOCKS5 listener; there is no WebView framework and it does not request the system VPN permission. Android 16/API 36 was tested in an arm64 emulator, not on a physical handset.
 
-1. Open TunK and paste a standard VLESS/TCP/TLS link into the masked field. Android preview accepts a narrower profile: omit optional ALPN and explicit verification flags. Certificate verification is always required.
+1. Open TunK and paste a standard VLESS/TCP/TLS link into the masked field. Android preview accepts the standard certificate-verified TLS options in the compatibility table below. Certificate verification is always required.
 2. Tap **Start proxy**, then **Copy local proxy URL** into a SOCKS5-capable app that supports username/password. Each session has a new local port and password. **Local proxy ready** confirms the listener, not a connection to the VPS.
 3. Stop from the app or the foreground notification. TunK does not persist the server key. The local URL expires when the session stops.
 
@@ -131,6 +146,14 @@ On 24 December 2026 a physical Intel Core i5-11400F (6 cores / 12 threads), 16 G
 | Legacy React build | npm ci and npm run build both exit 0; Vite 572 ms |
 
 Windows tests use the desktop CLI entry point and synthetic loopback TLS credentials. They do not prove a system-wide tunnel, GUI dialog, real German VPS connection or Internet throughput. The Windows benchmark is not directly comparable to the macOS benchmark: hardware, operating system, process launch behavior, and sampling differed. The temporary portable tools were isolated from the installed system.
+
+### Import parity checkpoint (24 December 2026)
+
+- Desktop: 39/39 local controller/import tests, including private offline CLI checks; repeat real TLS loopback fixture passed (7.39 / 11.03 ms direct / relay p50 for twelve interleaved 256 KiB requests).
+- Apple: 13/13 tests on macOS, including six common standard profile forms, six malformed/unsafe forms and three unsupported security modes; offline SwiftUI review only.
+- Android: signed debug APK build and a fresh disposable Android 16 arm64 emulator passed the same six/six/three import cases plus the existing service and certificate checks and 10 local TLS echo sessions. The emulator was stopped afterwards.
+
+The expanded Android ALPN and explicit safe verification flag compatibility was tested at profile/configuration level. The actual relay fixture used the ordinary TLS defaults; no arbitrary remote server, unsupported security mode, system tunnel, or physical Android device was tested. The previous Windows checkpoint tested the earlier 23-case version, not this new 39-case version on physical hardware.
 
 ## Development
 

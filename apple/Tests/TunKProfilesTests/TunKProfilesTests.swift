@@ -84,3 +84,32 @@ struct ProfilePreviewTests {
         #expect(!preview.isValid)
     }
 }
+
+struct CrossPlatformProfileTests {
+    let id = "22222222-1111-4444-8888-222222222222"
+    @Test func standardProfiles() throws {
+        let base = "vless://\(id)@example.com"
+        for link in [base + "?security=tls", base + ":8443/?security=tls#Office%20profile",
+                     "VLESS://\(id.uppercased())@vpn.example?security=tls",
+                     "vless://\(id)@[2001:db8::1]:443?security=tls&sni=vpn.example",
+                     base + "?security=tls&type=raw&flow=&headerType=none&allowInsecure=0&alpn=h2%2Chttp%2F1.1",
+                     base + "?type=tcp&security=tls&allowInsecure=false&encryption=none"] {
+            _ = try VLESSProfile(link: link)
+        }
+    }
+    @Test func malformedAndUnsafeOptions() {
+        for options in ["security=tls&", "security=tls&&type=tcp", "security=tls&sni=%ZZ",
+                        "security=tls&allowInsecure=1", "security=tls&sni=", "security=tls&sni=frommitm"] {
+            #expect(throws: VLESSProfile.ImportError.self) { _ = try VLESSProfile(link: "vless://\(id)@example.com?\(options)") }
+        }
+    }
+    @Test func unsupportedModeIsNeutralAndRedacted() {
+        for mode in ["reality", "none", "unknown"] {
+            let result = ProfilePreview.check("vless://\(id)@example.com?security=\(mode)&unrecognized=private-marker")
+            #expect(!result.isValid)
+            #expect(result.message == VLESSProfile.ImportError.unsupportedSecurity.rawValue)
+            #expect(!result.message.contains(id))
+            #expect(!result.message.contains("private-marker"))
+        }
+    }
+}
