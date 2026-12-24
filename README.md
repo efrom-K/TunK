@@ -27,7 +27,7 @@
 | **macOS** | Desktop command; masked link input | Apple M2: real TCP/TLS relay, outage and recovery, rejection of invalid UUID and wrong certificate name. |
 | **Windows** | Same desktop command; PowerShell-compatible | [Windows CI](https://github.com/efrom-K/TunK/actions/runs/50817840290): same real relay and recovery fixture passed. No physical Windows PC tested. |
 | **Android** | Native arm64 preview APK | Android 16 emulator: real relay on an isolated test endpoint, credential and certificate rejection, and stop cleanup. |
-| **iOS** | Apple Swift profile module; tunnel app in development | Six profile-import tests passed on M2. No iPhone app or IPA yet. |
+| **iOS** | Apple Swift profile module and offline review view; tunnel app in development | Profile import and private review-state tests on macOS. No iPhone app or IPA yet. |
 
 The repository also contains an older [Tauri/React desktop interface](public/src/App.tsx) and [Windows TUN experiments](src/network/). They are not the supported connection path described here. A successful React build is not proof of working system-wide tunneling.
 
@@ -108,6 +108,10 @@ The commands above build the React interface; the desktop relay test uses a real
 - Existing React interface: [public/src](public/src/).
 - Existing Rust/Tauri backend: [src](src/). Native development has additional [Tauri prerequisites](https://v2.tauri.app/start/prerequisites/) and is separate from the desktop relay mode.
 - Apple profile foundation: [apple](apple/), run `swift test --package-path apple --disable-xctest` on macOS. A device IPA needs full Xcode with the iPhoneOS SDK, a signed app and packet-tunnel extension, and the [Network Extension entitlement](https://developer.apple.com/documentation/networkextension/nepackettunnelprovider). The Swift package alone is not an iOS VPN or an installable IPA.
+
+### Apple offline review
+
+`TunKPreview` provides a native SwiftUI review view with masked input, explicit format validation, and a clear action. The input is cleared after checking; results do not echo the host, UUID, label, or link. A valid result means only that the format was accepted. This library does not request permissions, connect to a server, install a network extension, or change DNS, routes, or the system proxy. Use `swift build --package-path apple` and `swift test --package-path apple --disable-xctest` on macOS to validate the package. iOS UI execution and IPA generation remain unverified.
 
 ## License
 

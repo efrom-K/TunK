@@ -53,3 +53,31 @@ struct TunKProfilesTests {
         }
     }
 }
+
+struct ProfilePreviewTests {
+    @Test func testValidPreviewIsNotConnectivityClaim() {
+        let uuid = "11111111-2222-4333-8444-555555555555"
+        let preview = ProfilePreview.check("vless://\(uuid)@secret.example:443?security=tls#secret-name")
+        #expect(preview.isValid)
+        #expect(preview.message.contains("No connection tested"))
+        #expect(!preview.message.contains(uuid))
+        #expect(!preview.message.contains("secret"))
+    }
+
+    @Test func testInvalidPreviewNeverEchoesInput() {
+        let preview = ProfilePreview.check("private-secret")
+        #expect(!preview.isValid)
+        #expect(!preview.message.contains("private-secret"))
+    }
+
+    @Test func testClearStateDoesNotClaimSuccess() {
+        #expect(!ProfilePreview.idle.isValid)
+        #expect(ProfilePreview.idle.message == "No profile checked.")
+    }
+
+    @Test func testUnsafeOptionsAreRejected() {
+        let uuid = "11111111-2222-4333-8444-555555555555"
+        let preview = ProfilePreview.check("vless://\(uuid)@example.invalid?security=tls&allowInsecure=true")
+        #expect(!preview.isValid)
+    }
+}
