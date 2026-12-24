@@ -36,6 +36,9 @@ struct TunKProfilesTests {
         for link in [
             "vless://not-a-uuid@vpn.example:443?security=tls",
             "vless://\(user):password@vpn.example:443?security=tls",
+            "vless://\(user)@vpn.example:?security=tls",
+            "vless://\(user):@vpn.example?security=tls",
+            "vless://%31\(user.dropFirst())@vpn.example?security=tls",
             "vless://\(user)@vpn.example:0?security=tls",
             "vless://\(user)@vpn.example:65536?security=tls",
             "vless://\(user)@-invalid.example:443?security=tls",

@@ -24,6 +24,12 @@ export function profile(input) {
   const raw = input.trim();
   if (raw.length > 8192 || /[\s\u0000-\u001f\\]/u.test(raw))
     die("Invalid VLESS link.");
+  // URL normalizes an empty explicit password or port away. Reject these
+  // ambiguous forms before parsing so all platform importers fail closed.
+  const authority = raw.match(/^vless:\/\/([^/?#]+)/i)?.[1];
+  const parts = authority?.split("@");
+  if (!parts || parts.length !== 2 || parts[0].includes(":") || parts[1].endsWith(":"))
+    die("Expected vless://UUID@host:port.");
   let u;
   try {
     u = new URL(raw);

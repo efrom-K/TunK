@@ -59,3 +59,7 @@ desktop.ini
 # --- Logs ---
 *.log
 logs/
+
+# Local disposable emulator artifacts (never commit keys or images)
+/.test-avd/
+/.test-emulator/

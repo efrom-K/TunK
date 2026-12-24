@@ -45,6 +45,8 @@ for (const q of [
     assert.throws(() => profile(base + "?" + q)),
   );
 for (const raw of [
+  base + ":?security=tls",
+  "vless://" + id + ":@example.com?security=tls",
   base + ":0?security=tls",
   base + ":65536?security=tls",
   "https://invalid",

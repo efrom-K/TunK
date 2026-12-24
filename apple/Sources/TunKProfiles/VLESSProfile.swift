@@ -31,7 +31,16 @@ public struct VLESSProfile: Sendable, Equatable, CustomStringConvertible, Custom
               parts.path.isEmpty || parts.path == "/" else {
             throw ImportError.malformed
         }
-        guard parts.password == nil, let user = parts.user, let uuid = UUID(uuidString: user) else {
+        // URLComponents can normalize a trailing colon into an absent port.
+        guard let separator = trimmed.range(of: "://") else { throw ImportError.malformed }
+        let authority = trimmed[separator.upperBound...].prefix { !"/?#".contains($0) }
+        let authorityParts = authority.split(separator: "@", omittingEmptySubsequences: false)
+        guard authorityParts.count == 2, !authorityParts[1].hasSuffix(":") else {
+            throw ImportError.address
+        }
+        guard !authorityParts[0].contains(":"), parts.password == nil,
+              let user = parts.user, parts.percentEncodedUser == user,
+              let uuid = UUID(uuidString: user) else {
             throw ImportError.credentials
         }
         guard let host = parts.host,

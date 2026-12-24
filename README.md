@@ -95,6 +95,27 @@ These are local medians and a single post-transfer resident-memory snapshot, not
 
 Android 16 arm64 emulator, ordinary app with the listener running, no upstream connections or traffic; median of three process observations. The app/service used **31.4 MiB PSS** and Xray **17.4 MiB PSS**, for about **48.8 MiB combined PSS**. PSS apportions shared pages and is not directly comparable to the macOS RSS rows. No real-device memory or battery claim is made.
 
+### 24 December 2026 verification checkpoint
+
+Fresh offline regression on Apple M2, using the existing SHA-256 verified Xray 26.11.9 fixture runtime and exclusively synthetic loopback endpoints:
+
+| Verification | Result |
+| --- | --- |
+| Desktop profile/controller checks | 23/23 passed |
+| Desktop real TLS loopback | Exact 256 KiB payload; outage fails closed; new connections recover; wrong UUID, wrong TLS hostname rejected; malformed input not echoed; stop releases port |
+| Desktop p50, direct / via relay | 7.53 / 10.97 ms, 12 paired samples; +3.44 ms fixture overhead |
+| Desktop post-transfer RSS | 42.8 MiB launcher + 32.3 MiB core (one snapshot) |
+| React production build | Passed (legacy UI, not a tunnel test) |
+| Android preview | Fresh signed debug APK built; signature verified; fresh Android 16 arm64 emulator foreground-session checks passed; 10/10 independent loopback TCP echo sessions |
+| Android idle PSS | 24.67 MiB app + service, 16.87 MiB core; 41.55 MiB combined (median of 3 samples, rounding) |
+| Apple profile and review logic | 10/10 passed; SwiftUI library built on macOS |
+
+Desktop transfer figures and Android PSS are different kinds of measurements; do not compare them as a speed or memory ranking. The Android service rejected an untrusted test CA and a wrong local password. The separately launched positive fixture used the app-generated configuration with a test-only trust anchor. No certificate bypass was used. No host routing, DNS, system proxy, VPN, network extension, or physical-device settings were changed. The disposable emulator was stopped after testing.
+
+Desktop and Apple profile import now reject ambiguous links containing an explicitly empty port or password. Apple also rejects percent-encoded UUIDs, matching strict desktop/Android import. The default port remains 443 when omitted normally.
+
+The legacy React build passed; `npm audit --omit=dev` reported zero production dependency advisories at this checkpoint, while the full install reported eight development-dependency advisories. This is a separate maintenance issue, not a claim that the project is vulnerability-free. No forced dependency upgrades were applied. iOS app/IPA, physical Android/Windows tests, legacy TUN mode and real DE VPS connectivity remain unverified at this checkpoint.
+
 ## Development
 
 ```bash
