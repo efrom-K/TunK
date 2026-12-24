@@ -1,7 +1,8 @@
 use std::net::Ipv4Addr;
 use std::sync::Arc;
 
-use crate::config::{parse_singbox_json, parse_subscription_url, ProxyProfile};
+use serde::Serialize;
+use crate::config::{parse_xray_json, parse_subscription_url, ProxyProfile};
 use crate::network::dispatch;
 use crate::network::dns::DnsProxy;
 use crate::network::tun::WintunAdapter;
@@ -13,6 +14,15 @@ use tauri::State;
 const TUN_INTERFACE_NAME: &str = "vpn-tun";
 const DNS_BIND_ADDR: &str = "127.0.0.1:53";
 const DNSCACHE_SERVICE: &str = "Dnscache";
+
+#[derive(Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct Dashboard {
+    status: VpnStatus,
+    profile_id: Option<String>,
+    download: u64,
+    upload: u64,
+}
 
 /// Проверяет, свободен ли порт `127.0.0.1:53`.
 /// Если занят — останавливает службу Windows DNS Client (Dnscache) и ждёт
@@ -78,6 +88,16 @@ pub(crate) async fn toggle_vpn_impl(state: Arc<AppState>, enable: bool) -> Resul
             .find_profile(&profile_id)?
             .ok_or_else(|| format!("Профиль {} не найден", profile_id))?;
 
+        profile.validate_connection()?;
+        let proxy_ip = resolve_host_ipv4(&profile.server, profile.port).await;
+        let core = if profile.uses_xray() {
+            let ip = proxy_ip.ok_or("Не удалось определить IPv4 сервера Xray")?;
+            Some(Arc::new(crate::proxy::xray::Xray::start(&profile, Some(ip))
+                .await.map_err(|e| format!("{e:#}"))?))
+        } else {
+            None
+        };
+
         state.set_status(VpnStatus::Connecting);
         state.log("INFO", "Подключение к серверу...")?;
 
@@ -92,8 +112,7 @@ pub(crate) async fn toggle_vpn_impl(state: Arc<AppState>, enable: bool) -> Resul
         // 2. Extract Arc<Session> before moving the adapter into state.tunnel.
         let session = adapter.get_session().map_err(|e| e.to_string())?;
 
-        // 3. Resolve proxy server IP for the routing exclusion route (best-effort).
-        let proxy_ip = resolve_host_ipv4(&profile.server, profile.port).await;
+        // 3. Exclude the same IP that Xray received before DNS redirection.
         if let Some(ip) = proxy_ip {
             match adapter.configure_routing(ip) {
                 Ok(()) => state.log("INFO", &format!("Маршрутизация настроена, исключение: {}", ip))?,
@@ -145,6 +164,7 @@ pub(crate) async fn toggle_vpn_impl(state: Arc<AppState>, enable: bool) -> Resul
         state.register_task_handle(dns_handle.abort_handle());
 
         // 7. Spawn packet dispatch loop task.
+        *state.xray.lock().map_err(|e| e.to_string())? = core;
         let dispatch_state = state.clone();
         let dispatch_handle = tokio::spawn(async move {
             if let Err(e) = dispatch::run_dispatch(session, dispatch_state.clone()).await {
@@ -212,33 +232,26 @@ pub async fn add_subscription(
     state: State<'_, Arc<AppState>>,
     url: String,
 ) -> Result<Vec<ProxyProfile>, String> {
-    add_subscription_impl(&**state, &url)
+    add_subscription_impl(&**state, &url).map(profile_summaries)
 }
 
 fn add_subscription_impl(state: &AppState, url: &str) -> Result<Vec<ProxyProfile>, String> {
-    // Try sing-box JSON format first.
-    match parse_singbox_json(url) {
-        Ok(profiles) if !profiles.is_empty() => {
-            state.set_profiles(profiles.clone())?;
-            crate::config::save_profiles(&profiles).ok();
-            return Ok(profiles);
-        }
-        Ok(_) => {} // valid JSON but no VLESS outbounds — fall through to URL parsing
-        Err(_) => {} // not JSON — fall through to URL parsing
+    if state.get_status()? != VpnStatus::Disconnected {
+        return Err("Перед заменой профилей отключите VPN".into());
     }
-
-    // Fall back to line-by-line URL parsing.
-    let mut profiles = Vec::new();
-
-    for line in url.lines().map(str::trim).filter(|line| !line.is_empty()) {
-        profiles.push(parse_subscription_url(line)?);
-    }
+    let profiles = if url.trim_start().starts_with(['{', '[']) {
+        parse_xray_json(url)?
+    } else {
+        url.lines().map(str::trim).filter(|line| !line.is_empty())
+            .map(parse_subscription_url).collect::<Result<Vec<_>, _>>()?
+    };
 
     if profiles.is_empty() {
-        return Err("Подписка не содержит ни одного валидного URL".to_string());
+        return Err("Не найдено клиентских подключений Xray".to_string());
     }
 
     state.set_profiles(profiles.clone())?;
+    state.set_profile_id(None);
     crate::config::save_profiles(&profiles).ok();
     Ok(profiles)
 }
@@ -260,6 +273,22 @@ pub async fn get_vpn_status(state: State<'_, Arc<AppState>>) -> Result<VpnStatus
     state.get_status()
 }
 
+#[tauri::command]
+pub async fn clear_logs(state: State<'_, Arc<AppState>>) -> Result<(), String> {
+    state.clear_logs()
+}
+
+#[tauri::command]
+pub async fn get_dashboard(state: State<'_, Arc<AppState>>) -> Result<Dashboard, String> {
+    let stats = state.get_stats()?;
+    Ok(Dashboard {
+        status: state.get_status()?,
+        profile_id: state.get_profile_id(),
+        download: stats.download_speed_bps,
+        upload: stats.upload_speed_bps,
+    })
+}
+
 /// Возвращает суммарную скорость соединения (download + upload) в битах в секунду.
 #[tauri::command]
 pub async fn get_speed_bps(state: State<'_, Arc<AppState>>) -> Result<u64, String> {
@@ -277,6 +306,9 @@ pub async fn set_profile(
 }
 
 fn set_profile_impl(state: &AppState, profile_id: &str) -> Result<(), String> {
+    if state.get_status()? != VpnStatus::Disconnected {
+        return Err("Перед сменой профиля отключите VPN".into());
+    }
     state
         .find_profile(profile_id)?
         .ok_or_else(|| format!("Профиль {} не найден", profile_id))?;
@@ -287,7 +319,22 @@ fn set_profile_impl(state: &AppState, profile_id: &str) -> Result<(), String> {
 /// Возвращает список доступных профилей.
 #[tauri::command]
 pub async fn get_profiles(state: State<'_, Arc<AppState>>) -> Result<Vec<ProxyProfile>, String> {
-    state.get_profiles()
+    state.get_profiles().map(profile_summaries)
+}
+
+// Keep credentials, private keys and original links out of the webview.
+fn profile_summaries(mut profiles: Vec<ProxyProfile>) -> Vec<ProxyProfile> {
+    for profile in &mut profiles {
+        profile.url.clear();
+        profile.password = None;
+        profile.username = None;
+        profile.outbound = None;
+        profile.reality_short_id = None;
+        if let Some(t) = &mut profile.transport {
+            *t = crate::config::TransportSettings { network: t.network().to_owned(), ..Default::default() };
+        }
+    }
+    profiles
 }
 
 /// Возвращает накопленный журнал событий.
@@ -340,6 +387,15 @@ mod tests {
         let state = AppState::new();
         let stats = state.get_stats().unwrap();
         assert_eq!(stats.download_speed_bps + stats.upload_speed_bps, 0);
+    }
+
+    #[test]
+    fn profile_summary_omits_credentials() {
+        let p = parse_subscription_url("trojan://private-password@example.org:443?type=ws&path=private-path").unwrap();
+        let data = serde_json::to_string(&profile_summaries(vec![p])).unwrap();
+        assert!(!data.contains("private-password"));
+        assert!(!data.contains("private-path"));
+        assert!(data.contains("example.org"));
     }
 
     #[test]

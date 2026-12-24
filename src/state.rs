@@ -84,6 +84,7 @@ pub struct AppState {
     #[allow(dead_code)]
     pub profile_id: RwLock<Option<String>>,
     pub profiles: RwLock<Vec<ProxyProfile>>,
+    pub xray: Mutex<Option<Arc<crate::proxy::xray::Xray>>>,
     pub tunnel: Mutex<Option<WintunAdapter>>,
     /// Handles for the DNS proxy and dispatch loop tasks; aborted on disconnect.
     pub task_handles: Mutex<Vec<AbortHandle>>,
@@ -102,6 +103,7 @@ impl Default for AppState {
             logs: Arc::new(Mutex::new(Vec::new())),
             profile_id: RwLock::new(None),
             profiles: RwLock::new(Vec::new()),
+            xray: Mutex::new(None),
             tunnel: Mutex::new(None),
             task_handles: Mutex::new(Vec::new()),
             proxy_ip: Mutex::new(None),
@@ -283,6 +285,9 @@ impl AppState {
 
     /// Aborts all registered background tasks and clears the handle list.
     pub fn abort_background_tasks(&self) {
+        if let Ok(mut core) = self.xray.lock() {
+            core.take();
+        }
         if let Ok(mut handles) = self.task_handles.lock() {
             for h in handles.drain(..) {
                 h.abort();
@@ -505,6 +510,8 @@ mod tests {
             sni: None,
             flow: None,
             fingerprint: None,
+            outbound: None,
+            transport: None,
             tls: false,
         }
     }

@@ -2,8 +2,8 @@
   <img src="src/icons/128x128.png" width="72" alt="TunK icon"><br>
   TunK
 </h1>
-<p align="center"><strong>One link. One local proxy. No system-wide changes.</strong></p>
-<p align="center">A small VLESS/TLS client for an authorized server, with a deliberately simple connection flow.</p>
+<p align="center"><strong>Local proxy for desktop and Android · Windows VPN preview</strong></p>
+<p align="center">Use a local VLESS/TLS proxy for individual apps or explore the Windows client with Xray profiles.</p>
 
 <p align="center">
   <a href="#platforms"><img src="https://img.shields.io/badge/Targets-Windows%20%7C%20macOS%20%7C%20Android%20%7C%20iOS-263C50?style=flat-square" alt="Target platforms"></a>
@@ -12,28 +12,40 @@
   <a href="LICENSE"><img src="https://img.shields.io/badge/License-MIT-16634B?style=flat-square" alt="MIT"></a>
 </p>
 
-<p align="center"><a href="#platforms">Platforms</a> · <a href="#desktop-quick-start">Desktop</a> · <a href="#android-preview">Android</a> · <a href="#performance">Performance</a> · <a href="#development">Development</a></p>
+<p align="center"><a href="#platforms">Platforms</a> · <a href="#desktop-quick-start">Desktop CLI</a> · <a href="#windows-vpn-preview">Windows VPN</a> · <a href="#android-preview">Android</a> · <a href="#performance">Performance</a> · <a href="#development">Development</a></p>
 
 ## Why TunK
 
-- **Small footprint.** The desktop client runs a small controller and an upstream Xray process. It does not need a driver or administrator rights in local-proxy mode. See the measurements below for the actual footprint.
+- **Small footprint.** The desktop CLI runs a small controller and an upstream Xray process. It does not need a driver or administrator rights in local-proxy mode. See the measurements below for the actual footprint.
 - **Simple interaction.** Paste one profile, start the proxy, and point a SOCKS-capable app to the loopback address. Stop the proxy from the same session.
-- **Clear boundaries.** TunK does not redirect an app unless you configure that app to use its proxy. It is not a system-wide VPN, does not change Windows DNS or default routes in this mode, and requires a valid TLS certificate.
+- **Clear boundaries.** The CLI does not redirect an app unless you configure that app to use its proxy. It is not a system-wide VPN, does not change Windows DNS or default routes in this mode, and requires a valid TLS certificate.
 
 ## Platforms
 
 | Platform | Entry point | What was verified |
 | --- | --- | --- |
 | **macOS** | Desktop command; masked link input | Apple M2: real TCP/TLS relay, outage and recovery, rejection of invalid UUID and wrong certificate name. |
-| **Windows** | Same desktop command; PowerShell-compatible | [Windows CI](https://github.com/efrom-K/TunK/actions/runs/50817840290): same real relay and recovery fixture passed. No physical Windows PC tested. |
+| **Windows CLI** | Same desktop command; PowerShell-compatible | [Windows CI](https://github.com/efrom-K/TunK/actions/runs/50817840290): same real relay and recovery fixture passed. No physical Windows PC tested. |
+| **Windows VPN** | [Tauri client](docs/windows.md) | React build and Windows x64 Rust cross-check. Live Wintun routing still needs testing on Windows. |
 | **Android** | Native arm64 preview APK | Android 16 emulator: real relay on an isolated test endpoint, credential and certificate rejection, and stop cleanup. |
 | **iOS** | Apple Swift profile module; tunnel app in development | Six profile-import tests passed on M2. No iPhone app or IPA yet. |
 
-The repository also contains an older [Tauri/React desktop interface](public/src/App.tsx) and [Windows TUN experiments](src/network/). They are not the supported connection path described here. A successful React build is not proof of working system-wide tunneling.
+## Windows VPN preview
+
+Try the Russian-language dashboard on any development machine with Node.js. The browser demo simulates eight locations, connection status, latency and traffic. It uses no VPN credentials and leaves system networking unchanged.
+
+```bash
+npm ci
+npm run dev -- --host 127.0.0.1
+```
+
+Open the local URL printed by Vite. Choose a server to change the illustrated location. While connected, one click disconnects the old profile and reconnects with the new one. There is no confirmation dialog.
+
+**The native Windows app changes routes and DNS.** It supports VLESS/REALITY, Vision, XHTTP and additional Xray profiles. See [Windows setup, supported profiles and limits](docs/windows.md) before connecting. The CLI and mobile previews have separate compatibility limits.
 
 ## Desktop quick start
 
-1. Install Node.js and obtain the official [Xray-core release](https://github.com/XTLS/Xray-core/releases) for your OS and CPU. Verify the archive using the publisher's release checksum. TunK does not auto-download or bundle the executable.
+1. Install Node.js and obtain the tested [Xray-core 26.11.9 release](https://github.com/XTLS/Xray-core/releases/tag/v26.11.9) for your OS and CPU. Verify the archive using the publisher's release checksum. The CLI requires a separately installed executable.
 2. Run the command from the TunK checkout. Point it at the extracted executable:
 
 ```bash
@@ -51,7 +63,7 @@ For an authorized VPS in Germany, the country is not a client setting. What matt
 
 ### Link compatibility
 
-The supported desktop path accepts standard **VLESS over TCP with TLS** and certificate validation. It does not silently fall back to plaintext or accept unsupported transports. Ports and optional TLS server names must match the server configuration. The client cannot restore an already broken TCP session; after the server returns, apps make new connections through the same local proxy.
+The desktop CLI accepts standard **VLESS over TCP with TLS** and certificate validation. It does not silently fall back to plaintext or accept unsupported transports. Ports and optional TLS server names must match the server configuration. The client cannot restore an already broken TCP session; after the server returns, apps make new connections through the same local proxy.
 
 ### Troubleshooting
 
@@ -102,13 +114,13 @@ npm ci
 npm run build
 ```
 
-The commands above build the React interface; the desktop relay test uses a real Xray binary and a local test endpoint. Use `npm test` for the controller checks. With Node, curl, OpenSSL and an official verified Xray binary available, set `XRAY_BIN` to its absolute path and run `npm run test:relay`. The relay test uses synthetic loopback traffic, never a live VPS or real profile.
+The commands above build the React interface; the desktop relay test uses a real Xray binary and a local test endpoint. Use `npm test` for the controller checks. With Node, curl, OpenSSL and the verified Xray 26.11.9 binary used in CI available, set `XRAY_BIN` to its absolute path and run `npm run test:relay`. The relay test uses synthetic loopback traffic, never a live VPS or real profile.
 
 - Desktop connection path: [scripts/connect.mjs](scripts/connect.mjs).
-- Existing React interface: [public/src](public/src/).
-- Existing Rust/Tauri backend: [src](src/). Native development has additional [Tauri prerequisites](https://v2.tauri.app/start/prerequisites/) and is separate from the desktop relay mode.
+- React dashboard: [public/src](public/src/).
+- Windows Rust/Tauri backend: [src](src/). Native development has additional [Tauri prerequisites](https://v2.tauri.app/start/prerequisites/) and is separate from the desktop relay mode.
 - Apple profile foundation: [apple](apple/), run `swift test --package-path apple --disable-xctest` on macOS. A device IPA needs full Xcode with the iPhoneOS SDK, a signed app and packet-tunnel extension, and the [Network Extension entitlement](https://developer.apple.com/documentation/networkextension/nepackettunnelprovider). The Swift package alone is not an iOS VPN or an installable IPA.
 
 ## License
 
-TunK source is [MIT](LICENSE). The separately obtained desktop runtime and bundled Android [Xray-core v26.11.9 source](https://github.com/XTLS/Xray-core/tree/v26.11.9) are governed by [MPL-2.0](https://github.com/XTLS/Xray-core/blob/v26.11.9/LICENSE) and their own notices. The APK includes the third-party notices. Dependency and platform-tool licenses are unchanged. Report reproducible issues via [GitHub Issues](https://github.com/efrom-K/TunK/issues) without including credentials.
+TunK source is [MIT](LICENSE). The Windows preview bundles [Xray-core v26.12.22](https://github.com/XTLS/Xray-core/tree/v26.12.22) under [MPL-2.0](https://github.com/XTLS/Xray-core/blob/v26.12.22/LICENSE). The separately obtained desktop runtime and bundled Android [Xray-core v26.11.9 source](https://github.com/XTLS/Xray-core/tree/v26.11.9) are governed by [MPL-2.0](https://github.com/XTLS/Xray-core/blob/v26.11.9/LICENSE) and their own notices. The APK includes the third-party notices. Dependency and platform-tool licenses are unchanged. Report reproducible issues via [GitHub Issues](https://github.com/efrom-K/TunK/issues) without including credentials.

@@ -15,6 +15,7 @@ pub mod proxy {
     pub mod reality;
     pub mod sniffer;
     pub mod tls13;
+    pub mod xray;
 }
 
 pub mod utils;
@@ -24,7 +25,7 @@ pub use state::{VpnStatus, AppState};
 
 use std::sync::Arc;
 use commands::{
-    add_subscription, get_logs, get_profiles, get_speed_bps, get_vpn_status, set_profile,
+    add_subscription, clear_logs, get_dashboard, get_logs, get_profiles, get_speed_bps, get_vpn_status, set_profile,
     test_profile_connection, toggle_vpn,
 };
 use tauri::{
@@ -59,6 +60,8 @@ pub fn run() {
             set_profile,
             get_profiles,
             get_logs,
+            clear_logs,
+            get_dashboard,
             test_profile_connection,
         ])
         .run(tauri::generate_context!())

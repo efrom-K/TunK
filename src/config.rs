@@ -1,7 +1,13 @@
+use anyhow::anyhow;
 use base64::{engine::general_purpose, Engine as _};
 use percent_encoding::percent_decode_str;
 use serde::{Deserialize, Serialize};
-use std::collections::HashSet;
+#[path = "outbound.rs"]
+mod outbound;
+pub(crate) use outbound::stream_settings;
+pub use outbound::{parse_xray_json, XrayOutbound};
+// Compatibility for callers of the old Xray JSON parser.
+pub use outbound::parse_xray_json as parse_singbox_json;
 use std::path::PathBuf;
 use uuid::Uuid;
 
@@ -33,19 +39,204 @@ pub struct ProxyProfile {
     /// Использовать обычный TLS (security=tls без REALITY).
     #[serde(default)]
     pub tls: bool,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub transport: Option<TransportSettings>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub outbound: Option<XrayOutbound>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, Default, PartialEq, Eq, Hash)]
+#[serde(default)]
+pub struct TransportSettings {
+    pub network: String,
+    pub path: String,
+    pub host: String,
+    pub mode: String,
+    pub service_name: String,
+    pub authority: String,
+    pub alpn: Vec<String>,
+}
+
+impl TransportSettings {
+    fn from_url(url: &str) -> Self {
+        let mut q = parse_query_params(url);
+        let mut take = |k: &str| q.remove(k).unwrap_or_default();
+        Self {
+            network: take("type"),
+            path: take("path"),
+            host: take("host"),
+            mode: take("mode"),
+            service_name: take("serviceName"),
+            authority: take("authority"),
+            alpn: take("alpn")
+                .split(',')
+                .filter(|v| !v.is_empty())
+                .map(str::to_owned)
+                .collect(),
+        }
+    }
+
+    fn from_json(stream: &serde_json::Value) -> Self {
+        let network = stream["network"].as_str().unwrap_or("tcp");
+        let settings = &stream[format!("{network}Settings")];
+        let field = |key: &str| settings[key].as_str().unwrap_or("").to_string();
+        Self {
+            network: network.to_string(),
+            path: field("path"),
+            host: settings["host"]
+                .as_str()
+                .or_else(|| settings["headers"]["Host"].as_str())
+                .unwrap_or("")
+                .into(),
+            mode: if settings["multiMode"] == true {
+                "multi".into()
+            } else {
+                field("mode")
+            },
+            service_name: field("serviceName"),
+            authority: field("authority"),
+            alpn: serde_json::from_value(stream["tlsSettings"]["alpn"].clone()).unwrap_or_default(),
+        }
+    }
+
+    pub fn network(&self) -> &str {
+        match self.network.as_str() {
+            "" | "raw" => "tcp",
+            "splithttp" => "xhttp",
+            "websocket" => "ws",
+            "mkcp" => "kcp",
+            other => other,
+        }
+    }
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub enum ProtocolType {
     Vless,
+    Vmess,
+    Http,
+    Socks,
+    Wireguard,
+    Hysteria,
+    Masque,
     Shadowsocks,
     Trojan,
+}
+
+// ─── REALITY parameter helpers ───────────────────────────────────────────────
+
+/// Decodes a base64url X25519 public key (`pbk` field) into 32 bytes.
+fn parse_reality_pubkey(b64: &str) -> anyhow::Result<[u8; 32]> {
+    use base64::Engine as _;
+    let bytes = base64::engine::general_purpose::URL_SAFE_NO_PAD
+        .decode(b64)
+        .map_err(|e| anyhow!("REALITY pbk base64 decode: {}", e))?;
+    if bytes.len() != 32 {
+        return Err(anyhow!("REALITY pbk must be 32 bytes, got {}", bytes.len()));
+    }
+    if bytes.iter().all(|b| *b == 0) {
+        return Err(anyhow!("Недопустимый нулевой ключ REALITY"));
+    }
+    let mut out = [0u8; 32];
+    out.copy_from_slice(&bytes);
+    Ok(out)
+}
+
+/// Decodes a hex short_id (`sid` field, up to 8 bytes) into bytes.
+fn parse_reality_short_id(sid: Option<&str>) -> anyhow::Result<Vec<u8>> {
+    let sid = match sid {
+        None | Some("") => return Ok(vec![]),
+        Some(s) => s,
+    };
+    if !sid.bytes().all(|b| b.is_ascii_hexdigit()) || sid.len() % 2 != 0 || sid.len() > 16 {
+        return Err(anyhow!("REALITY sid must be 0–8 hex bytes"));
+    }
+    (0..sid.len())
+        .step_by(2)
+        .map(|i| u8::from_str_radix(&sid[i..i + 2], 16).map_err(|e| anyhow!("sid hex: {}", e)))
+        .collect()
+}
+
+impl ProxyProfile {
+    pub fn uses_xray(&self) -> bool {
+        self.outbound.is_some() || matches!(self.protocol, ProtocolType::Vless)
+            && (self.reality_public_key.is_some()
+                || self.flow.as_deref().is_some_and(|s| !s.is_empty())
+                || self.fingerprint.is_some()
+                || self
+                    .transport
+                    .as_ref()
+                    .is_some_and(|t| t.network() != "tcp" || !t.alpn.is_empty()))
+    }
+
+    pub fn validate_connection(&self) -> Result<(), String> {
+        if let Some(outbound) = &self.outbound {
+            outbound.validate(self)?;
+        }
+        if !matches!(self.protocol, ProtocolType::Vless) {
+            return Ok(());
+        }
+        let params = parse_query_params(&self.url);
+        let mode = params.get("security").map(String::as_str);
+        let reality = self.reality_public_key.is_some()
+            || mode == Some("reality")
+            || self.reality_short_id.is_some();
+        if !matches!(mode, None | Some("none" | "tls" | "reality"))
+            || (reality && (self.tls || !matches!(mode, None | Some("reality"))))
+            || (mode == Some("tls") && !self.tls)
+        {
+            return Err("Некорректный режим безопасности VLESS".into());
+        }
+        let t = self
+            .transport
+            .clone()
+            .unwrap_or_else(|| TransportSettings::from_url(&self.url));
+        if !matches!(t.network(), "tcp" | "xhttp" | "ws" | "grpc" | "httpupgrade" | "kcp" | "hysteria" | "xdrive") {
+            return Err("Неподдерживаемый транспорт VLESS".into());
+        }
+        if reality && !matches!(t.network(), "tcp" | "xhttp" | "grpc") {
+            return Err("REALITY поддерживает TCP/RAW, XHTTP и gRPC".into());
+        }
+        if let Some(flow) = self.flow.as_deref().filter(|s| !s.is_empty()) {
+            if flow != "xtls-rprx-vision" || t.network() != "tcp" || !(self.tls || reality) {
+                return Err("Для xtls-rprx-vision нужен TCP с TLS или REALITY".into());
+            }
+        }
+        if (t.network() == "xhttp"
+            && !matches!(
+                t.mode.as_str(),
+                "" | "auto" | "packet-up" | "stream-up" | "stream-one"
+            ))
+            || (t.network() == "grpc" && !matches!(t.mode.as_str(), "" | "gun" | "multi"))
+        {
+            return Err("Неверный mode транспорта VLESS".into());
+        }
+        if !reality {
+            return Ok(());
+        }
+        let key = self
+            .reality_public_key
+            .as_deref()
+            .ok_or("REALITY требует pbk")?;
+        parse_reality_pubkey(key).map_err(|e| e.to_string())?;
+        parse_reality_short_id(self.reality_short_id.as_deref()).map_err(|e| e.to_string())?;
+        if self.sni.as_deref().unwrap_or("").trim().is_empty() {
+            return Err("REALITY требует sni".into());
+        }
+        Ok(())
+    }
 }
 
 impl From<ProtocolType> for String {
     fn from(protocol: ProtocolType) -> Self {
         match protocol {
             ProtocolType::Vless => "vless".to_string(),
+            ProtocolType::Vmess => "vmess".to_string(),
+            ProtocolType::Http => "http".to_string(),
+            ProtocolType::Socks => "socks".to_string(),
+            ProtocolType::Wireguard => "wireguard".to_string(),
+            ProtocolType::Hysteria => "hysteria".to_string(),
+            ProtocolType::Masque => "masque".to_string(),
             ProtocolType::Shadowsocks => "ss".to_string(),
             ProtocolType::Trojan => "trojan".to_string(),
         }
@@ -124,8 +315,7 @@ impl Default for TunSettings {
     }
 }
 
-/// Разбирает строку подписки одного из поддерживаемых форматов
-/// (`vless://`, `ss://`, `trojan://`) в `ProxyProfile`.
+/// Разбирает ссылку клиентского подключения Xray.
 pub fn parse_subscription_url(url: &str) -> Result<ProxyProfile, String> {
     if let Some(rest) = url.strip_prefix("vless://") {
         parse_vless_url(url, rest)
@@ -134,7 +324,7 @@ pub fn parse_subscription_url(url: &str) -> Result<ProxyProfile, String> {
     } else if let Some(rest) = url.strip_prefix("trojan://") {
         parse_trojan_url(url, rest)
     } else {
-        Err(format!("Неподдерживаемая схема подписки: {}", url))
+        outbound::parse_link(url)
     }
 }
 
@@ -144,17 +334,17 @@ fn parse_vless_url(original_url: &str, rest: &str) -> Result<ProxyProfile, Strin
 
     let (uuid, host_port) = body
         .split_once('@')
-        .ok_or_else(|| format!("Некорректный VLESS URL: отсутствует UUID: {}", original_url))?;
+        .ok_or_else(|| "Некорректный VLESS URL: отсутствует UUID".to_string())?;
 
     if uuid.is_empty() {
-        return Err(format!("Некорректный VLESS URL: пустой UUID: {}", original_url));
+        return Err("Некорректный VLESS URL: пустой UUID".to_string());
     }
 
-    let (server, port) = split_host_port(host_port)?;
+    let (server, port) = split_host_port(host_port.trim_end_matches('/'))?;
     let name = extract_fragment_name(rest, &server);
     let params = parse_query_params(rest);
 
-    Ok(ProxyProfile {
+    let mut profile = ProxyProfile {
         id: Uuid::new_v4().to_string(),
         name,
         url: original_url.to_string(),
@@ -168,8 +358,13 @@ fn parse_vless_url(original_url: &str, rest: &str) -> Result<ProxyProfile, Strin
         sni: params.get("sni").cloned(),
         flow: params.get("flow").cloned(),
         fingerprint: params.get("fp").cloned(),
+        outbound: None,
+        transport: Some(TransportSettings::from_url(original_url)),
         tls: params.get("security").map(|s| s == "tls").unwrap_or(false),
-    })
+    };
+    outbound::apply_link_options(&mut profile)?;
+    profile.validate_connection()?;
+    Ok(profile)
 }
 
 /// Разбирает `trojan://password@host:port?params#name`.
@@ -178,16 +373,16 @@ fn parse_trojan_url(original_url: &str, rest: &str) -> Result<ProxyProfile, Stri
 
     let (password, host_port) = body
         .split_once('@')
-        .ok_or_else(|| format!("Некорректный Trojan URL: отсутствует пароль: {}", original_url))?;
+        .ok_or_else(|| "Некорректный Trojan URL: отсутствует пароль".to_string())?;
 
     if password.is_empty() {
-        return Err(format!("Некорректный Trojan URL: пустой пароль: {}", original_url));
+        return Err("Некорректный Trojan URL: пустой пароль".to_string());
     }
 
-    let (server, port) = split_host_port(host_port)?;
+    let (server, port) = split_host_port(host_port.trim_end_matches('/'))?;
     let name = extract_fragment_name(rest, &server);
 
-    Ok(ProxyProfile {
+    let mut profile = ProxyProfile {
         id: Uuid::new_v4().to_string(),
         name,
         url: original_url.to_string(),
@@ -195,33 +390,39 @@ fn parse_trojan_url(original_url: &str, rest: &str) -> Result<ProxyProfile, Stri
         server,
         port,
         username: None,
-        password: Some(password.to_string()),
+        password: Some(percent_decode_str(password).decode_utf8().map_err(|_| "Неверный пароль Trojan")?.into_owned()),
         reality_public_key: None,
         reality_short_id: None,
         sni: None,
         flow: None,
         fingerprint: None,
+        outbound: None,
+        transport: None,
         tls: false,
-    })
+    };
+    outbound::apply_link_options(&mut profile)?;
+    Ok(profile)
 }
 
 /// Разбирает `ss://base64(method:password)@host:port#name`.
 fn parse_shadowsocks_url(original_url: &str, rest: &str) -> Result<ProxyProfile, String> {
     let body = strip_query_and_fragment(rest);
 
-    let (userinfo, host_port) = body
-        .split_once('@')
-        .ok_or_else(|| format!("Некорректный Shadowsocks URL: отсутствуют учетные данные: {}", original_url))?;
+    let legacy;
+    let (userinfo, host_port) = if let Some(pair) = body.rsplit_once('@') {
+        pair
+    } else {
+        legacy = decode_base64_userinfo(body)?;
+        legacy.rsplit_once('@').ok_or("Неверная ссылка Shadowsocks")?
+    };
+    let decoded = percent_decode_str(userinfo).decode_utf8().map_err(|_| "Неверная ссылка Shadowsocks")?;
+    let credentials = if decoded.contains(':') { decoded.into_owned() } else { decode_base64_userinfo(&decoded)? };
+    let (method, password) = credentials.split_once(':').ok_or("Неверные учётные данные Shadowsocks")?;
 
-    let decoded = decode_base64_userinfo(userinfo)?;
-    let (method, password) = decoded
-        .split_once(':')
-        .ok_or_else(|| format!("Некорректные учетные данные Shadowsocks: {}", decoded))?;
-
-    let (server, port) = split_host_port(host_port)?;
+    let (server, port) = split_host_port(host_port.trim_end_matches('/'))?;
     let name = extract_fragment_name(rest, &server);
 
-    Ok(ProxyProfile {
+    let mut profile = ProxyProfile {
         id: Uuid::new_v4().to_string(),
         name,
         url: original_url.to_string(),
@@ -235,8 +436,12 @@ fn parse_shadowsocks_url(original_url: &str, rest: &str) -> Result<ProxyProfile,
         sni: None,
         flow: None,
         fingerprint: None,
+        outbound: None,
+        transport: None,
         tls: false,
-    })
+    };
+    outbound::apply_link_options(&mut profile)?;
+    Ok(profile)
 }
 
 /// Отрезает query-строку (`?...`) и fragment (`#...`) от части URL после userinfo/хоста.
@@ -278,7 +483,7 @@ fn split_host_port(host_port: &str) -> Result<(String, u16), String> {
         .parse::<u16>()
         .map_err(|_| format!("Некорректный порт: {}", port_str))?;
 
-    if host.is_empty() {
+    if host.is_empty() || port == 0 {
         return Err(format!("Некорректный адрес сервера: {}", host_port));
     }
 
@@ -294,150 +499,6 @@ fn extract_fragment_name(value: &str, default: &str) -> String {
             .unwrap_or_else(|_| default.to_string()),
         None => default.to_string(),
     }
-}
-
-/// Разбирает подписку в формате sing-box JSON (массив конфигов или один конфиг).
-/// Извлекает VLESS outbounds. Возвращает пустой Vec если JSON валиден, но VLESS не найден.
-/// Возвращает Err только если строка не является валидным JSON.
-pub fn parse_singbox_json(json: &str) -> Result<Vec<ProxyProfile>, String> {
-    let root: serde_json::Value =
-        serde_json::from_str(json).map_err(|e| format!("Невалидный JSON: {}", e))?;
-
-    let configs: Vec<&serde_json::Value> = match &root {
-        serde_json::Value::Array(arr) => arr.iter().collect(),
-        obj @ serde_json::Value::Object(_) => vec![obj],
-        _ => return Ok(Vec::new()),
-    };
-
-    let mut profiles = Vec::new();
-    let mut seen: HashSet<(String, u16)> = HashSet::new();
-
-    for config in configs {
-        let outbounds = match config.get("outbounds").and_then(|v| v.as_array()) {
-            Some(arr) => arr,
-            None => continue,
-        };
-
-        for outbound in outbounds {
-            let protocol = match outbound.get("protocol").and_then(|v| v.as_str()) {
-                Some(p) => p,
-                None => continue,
-            };
-
-            // Skip non-VLESS and utility outbound types
-            match protocol {
-                "vless" => {}
-                "freedom" | "blackhole" | "socks" | "http" | "dns" => continue,
-                _ => continue,
-            }
-
-            // Parse VLESS settings
-            let vnext = outbound
-                .pointer("/settings/vnext")
-                .and_then(|v| v.as_array())
-                .and_then(|arr| arr.first());
-
-            let vnext = match vnext {
-                Some(v) => v,
-                None => continue,
-            };
-
-            let server = match vnext.get("address").and_then(|v| v.as_str()) {
-                Some(s) if !s.is_empty() => s.to_string(),
-                _ => continue,
-            };
-
-            let port = match vnext.get("port").and_then(|v| v.as_u64()) {
-                Some(p) if p <= 65535 => p as u16,
-                _ => continue,
-            };
-
-            // Skip duplicates by (server, port)
-            if !seen.insert((server.clone(), port)) {
-                continue;
-            }
-
-            let uuid = vnext
-                .pointer("/users/0/id")
-                .and_then(|v| v.as_str())
-                .unwrap_or("")
-                .to_string();
-
-            let flow = vnext
-                .pointer("/users/0/flow")
-                .and_then(|v| v.as_str())
-                .filter(|s| !s.is_empty())
-                .map(|s| s.to_string());
-
-            let tag = outbound
-                .get("tag")
-                .and_then(|v| v.as_str())
-                .unwrap_or(&server)
-                .to_string();
-
-            // Parse stream settings
-            let security = outbound
-                .pointer("/streamSettings/security")
-                .and_then(|v| v.as_str())
-                .unwrap_or("none");
-
-            let (reality_public_key, reality_short_id, sni, fingerprint, tls) = match security {
-                "reality" => {
-                    let rs = outbound.pointer("/streamSettings/realitySettings");
-                    let pbk = rs
-                        .and_then(|r| r.get("publicKey"))
-                        .and_then(|v| v.as_str())
-                        .filter(|s| !s.is_empty())
-                        .map(|s| s.to_string());
-                    let sid = rs
-                        .and_then(|r| r.get("shortId"))
-                        .and_then(|v| v.as_str())
-                        .filter(|s| !s.is_empty())
-                        .map(|s| s.to_string());
-                    let sni_val = rs
-                        .and_then(|r| r.get("serverName"))
-                        .and_then(|v| v.as_str())
-                        .filter(|s| !s.is_empty())
-                        .map(|s| s.to_string());
-                    let fp = rs
-                        .and_then(|r| r.get("fingerprint"))
-                        .and_then(|v| v.as_str())
-                        .filter(|s| !s.is_empty())
-                        .map(|s| s.to_string());
-                    (pbk, sid, sni_val, fp, false)
-                }
-                "tls" => {
-                    let ts = outbound.pointer("/streamSettings/tlsSettings");
-                    let sni_val = ts
-                        .and_then(|t| t.get("serverName"))
-                        .and_then(|v| v.as_str())
-                        .filter(|s| !s.is_empty())
-                        .map(|s| s.to_string());
-                    (None, None, sni_val, None, true)
-                }
-                _ => (None, None, None, None, false),
-            };
-
-            profiles.push(ProxyProfile {
-                id: Uuid::new_v4().to_string(),
-                name: tag,
-                url: String::new(),
-                protocol: ProtocolType::Vless,
-                server,
-                port,
-                username: Some(uuid),
-                password: None,
-                reality_public_key,
-                reality_short_id,
-                sni,
-                flow,
-                fingerprint,
-                tls,
-            });
-        }
-    }
-
-    Ok(profiles)
 }
 
 /// Возвращает путь к файлу персистентных профилей (`%APPDATA%\TunKVPN\profiles.json`).
@@ -464,7 +525,16 @@ pub fn load_profiles() -> anyhow::Result<Vec<ProxyProfile>> {
         return Ok(Vec::new());
     }
     let content = std::fs::read_to_string(&path)?;
-    let profiles: Vec<ProxyProfile> = serde_json::from_str(&content)?;
+    let mut profiles: Vec<ProxyProfile> = serde_json::from_str(&content)?;
+    for profile in &mut profiles {
+        if profile.outbound.is_none() && !profile.url.is_empty() {
+            if let Ok(mut parsed) = parse_subscription_url(&profile.url) {
+                parsed.id = profile.id.clone();
+                parsed.name = profile.name.clone();
+                *profile = parsed;
+            }
+        }
+    }
     Ok(profiles)
 }
 
@@ -485,7 +555,7 @@ fn decode_base64_userinfo(data: &str) -> Result<String, String> {
         }
     }
 
-    Err(format!("Не удалось декодировать учетные данные Shadowsocks: {}", data))
+    Err("Не удалось декодировать данные base64".into())
 }
 
 #[cfg(test)]
@@ -529,6 +599,8 @@ mod tests {
             sni: None,
             flow: None,
             fingerprint: None,
+            outbound: None,
+            transport: None,
             tls: false,
         };
 
@@ -558,7 +630,7 @@ mod tests {
 
     #[test]
     fn test_parse_vless_url_with_reality_params() {
-        let url = "vless://550e8400-e29b-41d4-a716-446655440000@example.com:443?security=reality&encryption=none&pbk=AbCdEf1234567890_-AbCdEf1234567890_-AbCdEf1234&fp=firefox&type=tcp&flow=xtls-rprx-vision&sni=storage.example.net&sid=ab12cd34#%F0%9F%87%BANode";
+        let url = "vless://550e8400-e29b-41d4-a716-446655440000@example.com:443?security=reality&encryption=none&pbk=AQEBAQEBAQEBAQEBAQEBAQEBAQEBAQEBAQEBAQEBAQE&fp=firefox&type=tcp&flow=xtls-rprx-vision&sni=storage.example.net&sid=ab12cd34#%F0%9F%87%BANode";
 
         let profile = parse_subscription_url(url).unwrap();
 
@@ -567,7 +639,7 @@ mod tests {
         assert_eq!(profile.port, 443);
         assert_eq!(
             profile.reality_public_key.as_deref(),
-            Some("AbCdEf1234567890_-AbCdEf1234567890_-AbCdEf1234")
+            Some("AQEBAQEBAQEBAQEBAQEBAQEBAQEBAQEBAQEBAQEBAQE")
         );
         assert_eq!(profile.reality_short_id.as_deref(), Some("ab12cd34"));
         assert_eq!(profile.sni.as_deref(), Some("storage.example.net"));
@@ -651,7 +723,7 @@ mod tests {
                 "streamSettings": {
                     "security": "reality",
                     "realitySettings": {
-                        "publicKey": "AbCdEf1234567890_-AbCdEf1234567890_-AbCdEf1234",
+                        "publicKey": "AQEBAQEBAQEBAQEBAQEBAQEBAQEBAQEBAQEBAQEBAQE",
                         "shortId": "ab12cd34",
                         "serverName": "camouflage.example.com",
                         "fingerprint": "firefox"
@@ -673,7 +745,7 @@ mod tests {
         assert_eq!(p.flow.as_deref(), Some("xtls-rprx-vision"));
         assert_eq!(
             p.reality_public_key.as_deref(),
-            Some("AbCdEf1234567890_-AbCdEf1234567890_-AbCdEf1234")
+            Some("AQEBAQEBAQEBAQEBAQEBAQEBAQEBAQEBAQEBAQEBAQE")
         );
         assert_eq!(p.reality_short_id.as_deref(), Some("ab12cd34"));
         assert_eq!(p.sni.as_deref(), Some("camouflage.example.com"));
@@ -742,7 +814,7 @@ mod tests {
     }
 
     #[test]
-    fn test_parse_singbox_json_deduplicates_by_server_port() {
+    fn test_parse_singbox_json_deduplicates_identical_accounts() {
         let json = r#"[{
             "outbounds": [
                 {
@@ -752,13 +824,13 @@ mod tests {
                 },
                 {
                     "protocol": "vless", "tag": "node2",
-                    "settings": {"vnext": [{"address": "dup.example.com", "port": 443, "users": [{"id": "u2"}]}]},
+                    "settings": {"vnext": [{"address": "dup.example.com", "port": 443, "users": [{"id": "u1"}]}]},
                     "streamSettings": {"security": "none"}
                 }
             ]
         }]"#;
         let profiles = parse_singbox_json(json).unwrap();
-        // second entry with same (server, port) must be deduped
+        // A different tag alone should not duplicate the connection.
         assert_eq!(profiles.len(), 1);
         assert_eq!(profiles[0].name, "node1");
     }
@@ -782,5 +854,70 @@ mod tests {
     fn test_profiles_path_has_json_extension() {
         let path = super::profiles_path();
         assert_eq!(path.extension().and_then(|e| e.to_str()), Some("json"));
+    }
+
+    #[test]
+    fn invalid_reality_must_not_fall_back_to_tcp() {
+        for query in [
+            "security=reality",
+            "security=reality&pbk=bad&sni=a",
+            "security=reality&pbk=AQEBAQEBAQEBAQEBAQEBAQEBAQEBAQEBAQEBAQEBAQE&sni=a&sid=a界",
+        ] {
+            assert!(
+                parse_subscription_url(&format!("vless://id@example.com:443?{query}")).is_err()
+            );
+        }
+        assert!(
+            parse_singbox_json(&singbox_reality_json().replace("publicKey", "missing")).is_err()
+        );
+    }
+
+    // ── REALITY parameter helpers ──────────────────────────────────────────
+
+    #[test]
+    fn test_parse_reality_pubkey_valid() {
+        // 32 nonzero bytes base64url-encoded (no padding)
+        let b64 = base64::engine::general_purpose::URL_SAFE_NO_PAD.encode([1u8; 32]);
+        let key = parse_reality_pubkey(&b64).unwrap();
+        assert_eq!(key, [1u8; 32]);
+    }
+
+    #[test]
+    fn test_parse_reality_pubkey_wrong_length() {
+        let b64 = base64::engine::general_purpose::URL_SAFE_NO_PAD.encode([0u8; 16]); // too short
+        assert!(parse_reality_pubkey(&b64).is_err());
+    }
+
+    #[test]
+    fn test_parse_reality_pubkey_invalid_b64() {
+        assert!(parse_reality_pubkey("not!!base64").is_err());
+    }
+
+    #[test]
+    fn test_parse_reality_short_id_empty() {
+        assert_eq!(parse_reality_short_id(None).unwrap(), Vec::<u8>::new());
+        assert_eq!(parse_reality_short_id(Some("")).unwrap(), Vec::<u8>::new());
+    }
+
+    #[test]
+    fn test_parse_reality_short_id_valid() {
+        assert_eq!(
+            parse_reality_short_id(Some("abcd")).unwrap(),
+            vec![0xab, 0xcd]
+        );
+        assert_eq!(
+            parse_reality_short_id(Some("deadbeef01020304")).unwrap(),
+            vec![0xde, 0xad, 0xbe, 0xef, 0x01, 0x02, 0x03, 0x04]
+        );
+    }
+
+    #[test]
+    fn test_parse_reality_short_id_too_long() {
+        assert!(parse_reality_short_id(Some("aabbccddeeff00112233")).is_err()); // 10 bytes
+    }
+
+    #[test]
+    fn test_parse_reality_short_id_odd_hex() {
+        assert!(parse_reality_short_id(Some("abc")).is_err()); // odd length
     }
 }

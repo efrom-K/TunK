@@ -30,13 +30,14 @@ use tokio::time::timeout;
 use uuid::Uuid;
 
 use crate::config::{ProtocolType, ProxyProfile};
-use crate::proxy::reality::build_and_seal_client_hello;
-use crate::proxy::tls13::complete_tls13_handshake;
+use crate::proxy::xray::Xray;
+use std::sync::Arc;
 
 /// A proxy connection — either a plain TCP stream or a TLS-wrapped one.
 /// Implements AsyncRead + AsyncWrite so the relay task treats both identically.
 pub enum ProxyStream {
     Plain(TcpStream),
+    Xray(TcpStream, Arc<Xray>),
     Tls(tokio_native_tls::TlsStream<TcpStream>),
 }
 
@@ -47,7 +48,7 @@ impl AsyncRead for ProxyStream {
         buf: &mut ReadBuf<'_>,
     ) -> Poll<std::io::Result<()>> {
         match self.get_mut() {
-            ProxyStream::Plain(s) => Pin::new(s).poll_read(cx, buf),
+            ProxyStream::Plain(s) | ProxyStream::Xray(s, _) => Pin::new(s).poll_read(cx, buf),
             ProxyStream::Tls(s) => Pin::new(s).poll_read(cx, buf),
         }
     }
@@ -60,21 +61,21 @@ impl AsyncWrite for ProxyStream {
         buf: &[u8],
     ) -> Poll<std::io::Result<usize>> {
         match self.get_mut() {
-            ProxyStream::Plain(s) => Pin::new(s).poll_write(cx, buf),
+            ProxyStream::Plain(s) | ProxyStream::Xray(s, _) => Pin::new(s).poll_write(cx, buf),
             ProxyStream::Tls(s) => Pin::new(s).poll_write(cx, buf),
         }
     }
 
     fn poll_flush(self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<std::io::Result<()>> {
         match self.get_mut() {
-            ProxyStream::Plain(s) => Pin::new(s).poll_flush(cx),
+            ProxyStream::Plain(s) | ProxyStream::Xray(s, _) => Pin::new(s).poll_flush(cx),
             ProxyStream::Tls(s) => Pin::new(s).poll_flush(cx),
         }
     }
 
     fn poll_shutdown(self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<std::io::Result<()>> {
         match self.get_mut() {
-            ProxyStream::Plain(s) => Pin::new(s).poll_shutdown(cx),
+            ProxyStream::Plain(s) | ProxyStream::Xray(s, _) => Pin::new(s).poll_shutdown(cx),
             ProxyStream::Tls(s) => Pin::new(s).poll_shutdown(cx),
         }
     }
@@ -88,6 +89,40 @@ const AEAD_TAG_LEN: usize = 16;
 pub enum TargetAddr {
     Domain(String),
     Ip(IpAddr),
+}
+
+/// Native VLESS replies start with version, addon length and optional addons.
+/// Preserve progress across fragmented reads and cancelled select! branches.
+#[derive(Default)]
+pub(crate) struct VlessResponse {
+    version_read: bool,
+    remaining: Option<usize>,
+}
+
+impl VlessResponse {
+    pub(crate) fn payload<'a>(&mut self, mut data: &'a [u8]) -> Result<&'a [u8]> {
+        if !self.version_read {
+            let Some((&version, rest)) = data.split_first() else {
+                return Ok(data);
+            };
+            if version != 0 {
+                return Err(anyhow!("Неверная версия ответа VLESS"));
+            }
+            self.version_read = true;
+            data = rest;
+        }
+        if self.remaining.is_none() {
+            let Some((&length, rest)) = data.split_first() else {
+                return Ok(data);
+            };
+            self.remaining = Some(length as usize);
+            data = rest;
+        }
+        let remaining = self.remaining.as_mut().unwrap();
+        let skip = data.len().min(*remaining);
+        *remaining -= skip;
+        Ok(&data[skip..])
+    }
 }
 
 /// Собирает запрос VLESS (версия 0): version(1) + UUID(16) + addons(1=0) +
@@ -122,7 +157,7 @@ pub fn build_trojan_request(password: &str, target: &TargetAddr, port: u16) -> R
 
 /// Собирает SOCKS5-подобный адрес назначения, используемый в первом
 /// зашифрованном чанке Shadowsocks AEAD: ATYP + адрес + порт(2, BE).
-fn build_socks_address(target: &TargetAddr, port: u16) -> Result<Vec<u8>> {
+pub(super) fn build_socks_address(target: &TargetAddr, port: u16) -> Result<Vec<u8>> {
     let mut req = Vec::new();
     encode_address(&mut req, target, AddressEncoding::Socks5)?;
     req.extend_from_slice(&port.to_be_bytes());
@@ -405,11 +440,39 @@ impl ProxyConnector {
 
     /// Подключается к `profile.server:profile.port` и выполняет хендшейк
     /// протокола профиля для соединения с `target:target_port`.
-    /// Возвращает `ProxyStream` (Plain TCP или TLS), готовый к передаче данных.
-    /// Для VLESS-профилей с полем `reality_public_key` используется
-    /// полный TLS 1.3 / REALITY handshake вместо plain TCP.
-    /// Для VLESS-профилей с `tls == true` используется стандартный TLS.
-    pub async fn connect(profile: &ProxyProfile, target: &TargetAddr, target_port: u16) -> Result<ProxyStream> {
+    /// Standalone checks own their Xray process. VPN flows share the one in AppState.
+    pub async fn connect(
+        profile: &ProxyProfile,
+        target: &TargetAddr,
+        target_port: u16,
+    ) -> Result<ProxyStream> {
+        if profile.uses_xray() {
+            let core = Arc::new(Xray::start(profile, None).await?);
+            return Ok(ProxyStream::Xray(
+                core.connect(target, target_port).await?,
+                core,
+            ));
+        }
+        Self::connect_with_core(profile, target, target_port, None).await
+    }
+
+    pub(crate) async fn connect_with_core(
+        profile: &ProxyProfile,
+        target: &TargetAddr,
+        target_port: u16,
+        core: Option<Arc<Xray>>,
+    ) -> Result<ProxyStream> {
+        profile.validate_connection().map_err(anyhow::Error::msg)?;
+        if let Some(core) = core {
+            if core.profile_id != profile.id {
+                return Err(anyhow!("Сменился профиль Xray, переподключите VPN"));
+            }
+            // AppState owns the process so disconnect closes even outstanding streams.
+            return Ok(ProxyStream::Plain(core.connect(target, target_port).await?));
+        }
+        if profile.uses_xray() {
+            return Err(anyhow!("Переподключите VPN для запуска Xray"));
+        }
         let addr = format!("{}:{}", profile.server, profile.port);
 
         let tcp = timeout(Self::CONNECT_TIMEOUT, TcpStream::connect(&addr))
@@ -418,6 +481,9 @@ impl ProxyConnector {
             .map_err(|e| anyhow!("не удалось подключиться к {}: {}", addr, e))?;
 
         match profile.protocol {
+            ProtocolType::Vmess | ProtocolType::Socks | ProtocolType::Http |
+            ProtocolType::Wireguard | ProtocolType::Hysteria | ProtocolType::Masque =>
+                Err(anyhow!("Профиль Xray не содержит настроек подключения")),
             ProtocolType::Vless => {
                 let uuid_str = profile
                     .username
@@ -426,18 +492,6 @@ impl ProxyConnector {
                 let uuid = Uuid::parse_str(uuid_str)
                     .map_err(|e| anyhow!("некорректный UUID VLESS: {}", e))?;
                 let vless_req = build_vless_request(&uuid, target, target_port)?;
-
-                if let Some(pbk_b64) = &profile.reality_public_key {
-                    // ── VLESS + REALITY path ──────────────────────────────────
-                    let server_pubkey = parse_reality_pubkey(pbk_b64)?;
-                    let short_id = parse_reality_short_id(profile.reality_short_id.as_deref())?;
-                    let sni = profile.sni.as_deref().unwrap_or(&profile.server);
-                    let hello = build_and_seal_client_hello(sni, &server_pubkey, &short_id)?;
-
-                    let mut tls = complete_tls13_handshake(tcp, hello).await?;
-                    tls.send_app_data(&vless_req).await?;
-                    return Ok(ProxyStream::Plain(tls.into_inner()));
-                }
 
                 if profile.tls {
                     // ── VLESS + plain TLS path ────────────────────────────────
@@ -499,49 +553,33 @@ impl ProxyConnector {
     pub async fn measure_latency(profile: &ProxyProfile) -> Result<u64> {
         let start = Instant::now();
         let target = TargetAddr::Domain("www.gstatic.com".to_string());
-        let _stream = Self::connect(profile, &target, 443).await?;
+        let stream = Self::connect(profile, &target, 443).await?;
+        // SOCKS success alone does not confirm the remote proxy handshake.
+        if matches!(stream, ProxyStream::Xray(..)) {
+            let tls = tokio_native_tls::TlsConnector::from(tokio_native_tls::native_tls::TlsConnector::new()?);
+            timeout(Self::CONNECT_TIMEOUT, tls.connect("www.gstatic.com", stream))
+                .await.map_err(|_| anyhow!("Таймаут проверки Xray"))??;
+        }
         Ok(start.elapsed().as_millis() as u64)
     }
-}
-
-// ─── REALITY parameter helpers ───────────────────────────────────────────────
-
-/// Decodes a base64url X25519 public key (`pbk` field) into 32 bytes.
-fn parse_reality_pubkey(b64: &str) -> Result<[u8; 32]> {
-    use base64::Engine as _;
-    let bytes = base64::engine::general_purpose::URL_SAFE_NO_PAD
-        .decode(b64)
-        .map_err(|e| anyhow!("REALITY pbk base64 decode: {}", e))?;
-    if bytes.len() != 32 {
-        return Err(anyhow!("REALITY pbk must be 32 bytes, got {}", bytes.len()));
-    }
-    let mut out = [0u8; 32];
-    out.copy_from_slice(&bytes);
-    Ok(out)
-}
-
-/// Decodes a hex short_id (`sid` field, up to 8 bytes) into bytes.
-fn parse_reality_short_id(sid: Option<&str>) -> Result<Vec<u8>> {
-    let sid = match sid {
-        None | Some("") => return Ok(vec![]),
-        Some(s) => s,
-    };
-    if sid.len() % 2 != 0 || sid.len() > 16 {
-        return Err(anyhow!("REALITY sid must be 0–8 hex bytes, got {:?}", sid));
-    }
-    (0..sid.len())
-        .step_by(2)
-        .map(|i| u8::from_str_radix(&sid[i..i + 2], 16).map_err(|e| anyhow!("sid hex: {}", e)))
-        .collect()
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
-    use base64::Engine as _;
     use std::net::Ipv4Addr;
     use tokio::io::AsyncReadExt;
     use tokio::net::TcpListener;
+
+    #[test]
+    fn vless_reply_skips_fragmented_header_once() {
+        let mut reply = VlessResponse::default();
+        assert!(reply.payload(&[0]).unwrap().is_empty());
+        assert!(reply.payload(&[2, 1]).unwrap().is_empty());
+        assert_eq!(reply.payload(&[2, 3, 4]).unwrap(), &[3, 4]);
+        assert_eq!(reply.payload(&[0, 0, 5]).unwrap(), &[0, 0, 5]);
+        assert!(VlessResponse::default().payload(&[1, 0]).is_err());
+    }
 
     fn vless_profile(server: String, port: u16, uuid: &Uuid) -> ProxyProfile {
         ProxyProfile {
@@ -558,6 +596,8 @@ mod tests {
             sni: None,
             flow: None,
             fingerprint: None,
+            outbound: None,
+            transport: None,
             tls: false,
         }
     }
@@ -577,6 +617,8 @@ mod tests {
             sni: None,
             flow: None,
             fingerprint: None,
+            outbound: None,
+            transport: None,
             tls: false,
         }
     }
@@ -596,6 +638,8 @@ mod tests {
             sni: None,
             flow: None,
             fingerprint: None,
+            outbound: None,
+            transport: None,
             tls: false,
         }
     }
@@ -820,8 +864,8 @@ mod tests {
         for line in content.lines().map(str::trim).filter(|l| !l.is_empty()) {
             let profile = match crate::config::parse_subscription_url(line) {
                 Ok(profile) => profile,
-                Err(e) => {
-                    println!("SKIP (parse error): {} -> {}", line, e);
+                Err(_) => {
+                    println!("SKIP: некорректный профиль");
                     continue;
                 }
             };
@@ -831,52 +875,6 @@ mod tests {
                 Err(e) => println!("FAIL {} ({}:{}) -> {}", profile.name, profile.server, profile.port, e),
             }
         }
-    }
-
-    // ── REALITY parameter helpers ──────────────────────────────────────────
-
-    #[test]
-    fn test_parse_reality_pubkey_valid() {
-        // 32 zero bytes base64url-encoded (no padding)
-        let b64 = base64::engine::general_purpose::URL_SAFE_NO_PAD
-            .encode([0u8; 32]);
-        let key = parse_reality_pubkey(&b64).unwrap();
-        assert_eq!(key, [0u8; 32]);
-    }
-
-    #[test]
-    fn test_parse_reality_pubkey_wrong_length() {
-        let b64 = base64::engine::general_purpose::URL_SAFE_NO_PAD
-            .encode([0u8; 16]); // too short
-        assert!(parse_reality_pubkey(&b64).is_err());
-    }
-
-    #[test]
-    fn test_parse_reality_pubkey_invalid_b64() {
-        assert!(parse_reality_pubkey("not!!base64").is_err());
-    }
-
-    #[test]
-    fn test_parse_reality_short_id_empty() {
-        assert_eq!(parse_reality_short_id(None).unwrap(), Vec::<u8>::new());
-        assert_eq!(parse_reality_short_id(Some("")).unwrap(), Vec::<u8>::new());
-    }
-
-    #[test]
-    fn test_parse_reality_short_id_valid() {
-        assert_eq!(parse_reality_short_id(Some("abcd")).unwrap(), vec![0xab, 0xcd]);
-        assert_eq!(parse_reality_short_id(Some("deadbeef01020304")).unwrap(),
-            vec![0xde, 0xad, 0xbe, 0xef, 0x01, 0x02, 0x03, 0x04]);
-    }
-
-    #[test]
-    fn test_parse_reality_short_id_too_long() {
-        assert!(parse_reality_short_id(Some("aabbccddeeff00112233")).is_err()); // 10 bytes
-    }
-
-    #[test]
-    fn test_parse_reality_short_id_odd_hex() {
-        assert!(parse_reality_short_id(Some("abc")).is_err()); // odd length
     }
 
     /// Verifies that `ProxyStream::Plain` wraps a TcpStream without network access.

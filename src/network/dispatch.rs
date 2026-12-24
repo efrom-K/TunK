@@ -14,8 +14,8 @@ use rand::Rng;
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
 use tokio::sync::mpsc;
 
-use crate::config::ProxyProfile;
-use crate::proxy::connector::{ProxyConnector, ProxyStream, TargetAddr};
+use crate::config::{ProtocolType, ProxyProfile};
+use crate::proxy::connector::{ProxyConnector, ProxyStream, TargetAddr, VlessResponse};
 use crate::state::AppState;
 
 // ─── TCP flag bitmasks ────────────────────────────────────────────────────────
@@ -238,7 +238,8 @@ async fn relay_flow(
     state: Arc<AppState>,
     last_active: Arc<AtomicU64>,
 ) -> Result<()> {
-    let proxy_stream: ProxyStream = match ProxyConnector::connect(&profile, &target, dst_port).await {
+    let core = state.xray.lock().map_err(|_| anyhow!("Xray state unavailable"))?.clone();
+    let proxy_stream: ProxyStream = match ProxyConnector::connect_with_core(&profile, &target, dst_port, core).await {
         Ok(s) => s,
         Err(e) => {
             // Signal connection failure with a RST
@@ -251,6 +252,9 @@ async fn relay_flow(
         }
     };
 
+    // Xray already removes VLESS framing on its SOCKS side.
+    let mut reply = (matches!(profile.protocol, ProtocolType::Vless) && !profile.uses_xray())
+        .then(VlessResponse::default);
     let (mut pr, mut pw) = tokio::io::split(proxy_stream);
     let mut buf = [0u8; 8192];
 
@@ -282,8 +286,12 @@ async fn relay_flow(
                 match n {
                     Ok(0) | Err(_) => break,
                     Ok(n) => {
+                        let payload = match &mut reply {
+                            Some(header) => header.payload(&buf[..n])?,
+                            None => &buf[..n],
+                        };
                         // Segment into ≤1400-byte chunks to stay within MTU
-                        for chunk in buf[..n].chunks(1400) {
+                        for chunk in payload.chunks(1400) {
                             let pkt = build_tcp(
                                 server_ip, dst_port, client_ip, client_port,
                                 our_seq, client_next, TCP_PSH | TCP_ACK, 65535, chunk,
@@ -294,7 +302,7 @@ async fn relay_flow(
                         last_active.store(now_secs(), Ordering::Relaxed);
                         if let Ok(mut stats) = state.stats.write() {
                             stats.download_speed_bps =
-                                stats.download_speed_bps.saturating_add(n as u64);
+                                stats.download_speed_bps.saturating_add(payload.len() as u64);
                         }
                     }
                 }

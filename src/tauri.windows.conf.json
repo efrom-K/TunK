@@ -1,0 +1,9 @@
+{
+  "build": {
+    "beforeBuildCommand": "node scripts/prepare-xray.mjs && npm run build",
+    "beforeDevCommand": "node scripts/prepare-xray.mjs && npm run dev"
+  },
+  "bundle": {
+    "externalBin": ["binaries/xray"]
+  }
+}
